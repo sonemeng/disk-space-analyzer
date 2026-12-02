@@ -2,13 +2,25 @@
 /**
  * 计划任务诊断面板。
  *
- * 只读：不给「一键禁用」。计划任务里混着系统更新、安全防护、备份与还原点创建，
- * 误禁用的后果比磁盘占用严重得多。本面板的职责是把「这是什么、为什么这么归类」
- * 讲清楚，并指出唯一的真正垃圾——指向已卸载软件的残留任务。
+ * 只做两件事：
+ * 1. 按证据分类展示全部任务（含隐藏任务）
+ * 2. 允许删除「卸载残留」——即动作程序所在目录都已不存在的任务
+ *
+ * 系统任务（更新 / 安全防护 / 备份还原）一律只读：误禁用的后果远大于磁盘占用。
+ * 删除残留时每条都先导出 XML 备份，删后复查，复查不过就回滚。
+ * 未提权时整批拒绝——回滚依赖注册任务，实测未提权时该调用返回拒绝访问。
  */
 import { computed, onMounted, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
-import { AlertTriangle, ChevronDown, LoaderCircle, RefreshCw } from '@lucide/vue'
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  LoaderCircle,
+  RefreshCw,
+  ShieldAlert,
+  X,
+} from '@lucide/vue'
 
 interface TaskItem {
   path: string
@@ -23,12 +35,36 @@ interface TaskItem {
   lastOk: boolean
 }
 
+interface ScanResult {
+  elevated: boolean
+  items: TaskItem[]
+}
+
+interface RemovalItem {
+  path: string
+  ok: boolean
+  message: string
+  rolledBack: boolean
+}
+
+interface RemovalReport {
+  removed: number
+  failed: number
+  backupDir: string
+  items: RemovalItem[]
+}
+
 const items = ref<TaskItem[]>([])
+const elevated = ref(false)
 const loading = ref(false)
 const error = ref('')
 const filter = ref<'all' | 'suspect' | 'third' | 'system'>('all')
 const keyword = ref('')
 const expanded = ref('')
+const selected = ref<string[]>([])
+const confirming = ref(false)
+const removing = ref(false)
+const report = ref<RemovalReport | null>(null)
 
 const CATEGORY_LABEL: Record<string, string> = {
   orphan: '卸载残留',
@@ -53,7 +89,12 @@ async function load() {
   loading.value = true
   error.value = ''
   try {
-    items.value = await invoke<TaskItem[]>('scan_scheduled_tasks')
+    const result = await invoke<ScanResult>('scan_scheduled_tasks')
+    items.value = result.items
+    elevated.value = result.elevated
+    // 重新扫描后丢掉已不存在的选择
+    const alive = new Set(result.items.filter((i) => i.category === 'orphan').map((i) => i.path))
+    selected.value = selected.value.filter((path) => alive.has(path))
   } catch (value) {
     error.value = typeof value === 'string' ? value : '读取计划任务失败'
   } finally {
@@ -97,8 +138,46 @@ const visible = computed(() => {
   return list
 })
 
+/** 当前列表里可删除的残留 */
+const deletableInView = computed(() => visible.value.filter((item) => item.category === 'orphan'))
+const allSelected = computed(
+  () =>
+    deletableInView.value.length > 0 &&
+    deletableInView.value.every((item) => selected.value.includes(item.path)),
+)
+
 function toggle(path: string) {
   expanded.value = expanded.value === path ? '' : path
+}
+
+function toggleSelect(path: string) {
+  selected.value = selected.value.includes(path)
+    ? selected.value.filter((p) => p !== path)
+    : [...selected.value, path]
+}
+
+function toggleSelectAll() {
+  selected.value = allSelected.value ? [] : deletableInView.value.map((item) => item.path)
+}
+
+async function runRemoval() {
+  if (!selected.value.length) return
+  removing.value = true
+  error.value = ''
+  try {
+    const result = await invoke<RemovalReport>('remove_orphan_tasks', {
+      paths: selected.value,
+    })
+    report.value = result
+    confirming.value = false
+    selected.value = []
+    await load()
+  } catch (value) {
+    error.value = typeof value === 'string' ? value : '删除残留任务失败'
+    confirming.value = false
+  } finally {
+    removing.value = false
+  }
 }
 
 function badgeClass(category: string): string {
@@ -141,6 +220,34 @@ onMounted(load)
         <span :class="{ warn: counts.failed > 0 }">上次失败 <b>{{ counts.failed }}</b></span>
       </div>
 
+      <div v-if="counts.suspect > 0" class="task-danger">
+        <AlertTriangle :size="14" />
+        <span>残留任务的程序目录已不存在，删除前会导出备份到本机</span>
+        <button
+          class="button danger compact"
+          :disabled="!selected.length || !elevated"
+          :title="elevated ? '' : '需要以管理员身份运行'"
+          @click="confirming = true"
+        >
+          删除残留{{ selected.length ? ` (${selected.length})` : '' }}
+        </button>
+      </div>
+      <div v-if="!elevated && counts.suspect > 0" class="task-hint">
+        <ShieldAlert :size="13" />
+        <span>未以管理员身份运行：删除已禁用。回滚需要注册任务，未提权时该操作会被系统拒绝。</span>
+      </div>
+
+      <div v-if="report" class="task-report" :class="{ bad: report.failed > 0 }">
+        <b>已删除 {{ report.removed }} 项</b>
+        <span v-if="report.failed"> · 失败 {{ report.failed }} 项</span>
+        <small v-if="report.backupDir" :title="report.backupDir">备份：{{ report.backupDir }}</small>
+        <ul v-if="report.failed">
+          <li v-for="item in report.items.filter((i) => !i.ok)" :key="item.path">
+            {{ item.path }} — {{ item.message }}
+          </li>
+        </ul>
+      </div>
+
       <div class="task-tools">
         <div class="task-filters">
           <button type="button" :class="{ active: filter === 'all' }" @click="filter = 'all'">
@@ -167,6 +274,14 @@ onMounted(load)
           >
             系统
           </button>
+          <button
+            v-if="deletableInView.length"
+            type="button"
+            class="select-all"
+            @click="toggleSelectAll"
+          >
+            {{ allSelected ? '取消全选' : '全选残留' }}
+          </button>
         </div>
         <input v-model="keyword" class="task-search" type="search" placeholder="按名称 / 路径筛选" />
       </div>
@@ -182,18 +297,35 @@ onMounted(load)
           class="task-row"
           :class="{ open: expanded === item.path }"
         >
-          <button type="button" class="task-head" @click="toggle(item.path)">
-            <ChevronDown :size="14" class="task-caret" />
-            <span class="task-name">
-              <b>{{ item.name }}</b>
-              <small :title="item.path">{{ item.path }}</small>
+          <div class="task-head">
+            <span class="task-check">
+              <button
+                v-if="item.category === 'orphan'"
+                type="button"
+                class="check-box"
+                :class="{ checked: selected.includes(item.path) }"
+                :aria-label="`选择 ${item.name}`"
+                :disabled="!elevated"
+                @click="toggleSelect(item.path)"
+              >
+                <Check v-if="selected.includes(item.path)" :size="12" />
+              </button>
             </span>
-            <span :class="badgeClass(item.category)">{{ CATEGORY_LABEL[item.category] ?? item.category }}</span>
-            <span class="task-state" :class="{ off: item.state === 'disabled' }">
-              {{ STATE_LABEL[item.state] ?? item.state }}
-            </span>
-            <span class="task-next">{{ item.nextRun || '—' }}</span>
-          </button>
+            <button type="button" class="task-main" @click="toggle(item.path)">
+              <ChevronDown :size="14" class="task-caret" />
+              <span class="task-name">
+                <b>{{ item.name }}</b>
+                <small :title="item.path">{{ item.path }}</small>
+              </span>
+              <span :class="badgeClass(item.category)">{{
+                CATEGORY_LABEL[item.category] ?? item.category
+              }}</span>
+              <span class="task-state" :class="{ off: item.state === 'disabled' }">
+                {{ STATE_LABEL[item.state] ?? item.state }}
+              </span>
+              <span class="task-next">{{ item.nextRun || '—' }}</span>
+            </button>
+          </div>
           <div v-if="expanded === item.path" class="task-detail">
             <div><span>动作程序</span><em>{{ item.exe || '无独立程序' }}</em></div>
             <div><span>分类依据</span><em>{{ item.reason }}</em></div>
@@ -205,6 +337,24 @@ onMounted(load)
         </div>
       </div>
     </template>
+
+    <div v-if="confirming" class="modal-backdrop">
+      <section class="confirm-dialog" role="dialog" aria-modal="true" aria-label="删除残留任务">
+        <button class="dialog-close" aria-label="关闭" @click="confirming = false"><X :size="18" /></button>
+        <span class="dialog-icon"><AlertTriangle :size="24" /></span>
+        <h2>删除 {{ selected.length }} 个残留任务</h2>
+        <p>每条会先导出完整 XML 到本机备份目录，再删除并复查；复查未消失会自动回滚。</p>
+        <div class="confirm-items">
+          <div v-for="path in selected" :key="path"><span>{{ path }}</span></div>
+        </div>
+        <div class="dialog-actions">
+          <button class="button secondary" :disabled="removing" @click="confirming = false">取消</button>
+          <button class="button danger-solid" :disabled="removing" @click="runRemoval">
+            <LoaderCircle v-if="removing" :size="15" class="spin" />{{ removing ? '删除中' : '确认删除' }}
+          </button>
+        </div>
+      </section>
+    </div>
   </section>
 </template>
 
@@ -248,6 +398,55 @@ onMounted(load)
 .task-summary .warn b {
   color: #b4491f;
 }
+.task-danger {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 10px 13px;
+  border-radius: 5px;
+  background: #fff7ed;
+  border: 1px solid #fed7aa;
+  color: #9a3412;
+  font-size: 10px;
+}
+.task-danger span {
+  flex: 1;
+}
+.task-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 10px;
+  color: #94620d;
+}
+.task-report {
+  margin-top: 10px;
+  padding: 10px 13px;
+  border-radius: 5px;
+  background: #eff8f4;
+  border: 1px solid #bfe2d5;
+  color: #176b50;
+  font-size: 10px;
+}
+.task-report.bad {
+  background: #fef0ed;
+  border-color: #f8c6bd;
+  color: #9f2e1e;
+}
+.task-report small {
+  display: block;
+  margin-top: 5px;
+  color: #609381;
+  word-break: break-all;
+}
+.task-report ul {
+  margin: 6px 0 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 3px;
+}
 .task-tools {
   display: flex;
   align-items: center;
@@ -257,6 +456,7 @@ onMounted(load)
 }
 .task-filters {
   display: inline-flex;
+  align-items: center;
   gap: 2px;
 }
 .task-filters button {
@@ -271,6 +471,10 @@ onMounted(load)
   background: #eef1f4;
   color: #1d2939;
   font-weight: 650;
+}
+.task-filters .select-all {
+  margin-left: 8px;
+  color: #3475b8;
 }
 .task-search {
   width: 200px;
@@ -295,7 +499,38 @@ onMounted(load)
   border-bottom: 0;
 }
 .task-head {
-  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+.task-check {
+  width: 22px;
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.check-box {
+  width: 16px;
+  height: 16px;
+  border: 1px solid #b8c0ca;
+  border-radius: 3px;
+  background: #fff;
+  color: #fff;
+  display: grid;
+  place-items: center;
+  padding: 0;
+}
+.check-box.checked {
+  background: #c94331;
+  border-color: #c94331;
+}
+.check-box:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.task-main {
+  flex: 1;
+  min-width: 0;
   border: 0;
   background: transparent;
   padding: 9px 4px;
@@ -305,7 +540,7 @@ onMounted(load)
   align-items: center;
   text-align: left;
 }
-.task-head:hover {
+.task-main:hover {
   background: #fafbfc;
 }
 .task-caret {
@@ -414,9 +649,13 @@ onMounted(load)
   align-items: center;
   color: #b4491f;
 }
+.confirm-items {
+  max-height: 220px;
+  overflow: auto;
+}
 
 @media (max-width: 1050px) {
-  .task-head {
+  .task-main {
     grid-template-columns: 14px minmax(0, 1fr) 76px 58px;
   }
   .task-next {

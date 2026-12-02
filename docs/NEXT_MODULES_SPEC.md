@@ -264,8 +264,26 @@ orphan 0 / broken 0
    - 任务路径前缀 → 安全防护 / 系统更新 / 备份还原 / 磁盘维护 / 系统组件 / 第三方
    - 动作程序的父目录是否存在 → 卸载残留（父目录没了）或路径失效（仅程序缺失）
    - 只有「第三方」任务才允许被标成残留；系统任务的文件缺失按「组件变更」处理，不标可清理
-2. 不给一键禁用：计划任务里混着系统更新、安全防护、还原点创建，
-   误禁用后果远大于磁盘占用。删除能力若要做，必须先导出 XML 再删。
+2. 系统任务（更新 / 安全防护 / 备份还原 / 磁盘维护 / 系统组件）不给任何开关：
+   误禁用后果远大于磁盘占用。**只有「卸载残留」可删**。
+
+### 删除残留的实现与权限前提
+
+| 步骤 | 调用 | 失败时的处置 |
+|------|------|--------------|
+| 重新确认仍是残留 | `GetTask` + 动作程序父目录探测 | 程序已恢复 → 跳过，不删 |
+| 导出备份 | `IRegisteredTask::Xml()` 写入 `app_data/task-backups/<时间戳>/` | 写不出 → 不删 |
+| 删除 | `ITaskFolder::DeleteTask(name, 0)` | 失败 → 报错，备份保留 |
+| 复查 | 再次 `GetTask` | 仍在 → 用备份 `RegisterTask` 回滚并报失败 |
+
+**权限是硬前提，实测结论**：未提权（UAC 标准令牌）时 `RegisterTask` 返回
+`0x80070005 拒绝访问`，两种登录类型（`TASK_LOGON_NONE` / `TASK_LOGON_INTERACTIVE_TOKEN`）
+都一样，连不含 `<Principals>` 的最小 XML 也一样——**是权限，不是参数**。
+由于回滚依赖 `RegisterTask`，未提权时"删了删错没有退路"，
+因此 `remove_orphans` 在未提权时**整批拒绝**，一条都不动。
+
+`is_elevated()` 用 `OpenProcessToken` + `GetTokenInformation(TokenElevation)` 判定，
+注意 `OpenProcessToken` 在 `Win32::System::Threading` 而不在 `Win32::Security`。
 3. 额外提供「下次运行时间」（OLE 日期转换）与「上次运行返回码」，
    让页面从清单变成诊断。
 

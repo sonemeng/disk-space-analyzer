@@ -2648,11 +2648,30 @@ fn clean_toolai_path(
 ///
 /// 只读：任何修改动作都不代执行，由用户按提示的官方命令自行操作。
 /// 枚举计划任务并分类。只读，不做任何修改。
+///
+/// 同时回传当前进程是否提权：删除残留任务需要它，因为回滚依赖注册任务。
 #[tauri::command]
-async fn scan_scheduled_tasks() -> Result<Vec<task_sched::ScheduledTaskItem>, String> {
-    tauri::async_runtime::spawn_blocking(task_sched::scan)
+async fn scan_scheduled_tasks() -> Result<task_sched::ScanResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let items = task_sched::scan()?;
+        Ok(task_sched::ScanResult {
+            elevated: task_sched::is_elevated(),
+            items,
+        })
+    })
+    .await
+    .map_err(|e| format!("计划任务枚举异常: {e}"))?
+}
+
+/// 删除指定的**卸载残留**任务。
+///
+/// 每条都先导出 XML 备份，删除后复查；复查发现仍在则用备份回滚。
+/// 未提权时整批拒绝——回滚需要注册任务，未提权时该调用返回拒绝访问。
+#[tauri::command]
+async fn remove_orphan_tasks(paths: Vec<String>) -> Result<task_sched::RemovalReport, String> {
+    tauri::async_runtime::spawn_blocking(move || task_sched::remove_orphans(&paths))
         .await
-        .map_err(|e| format!("计划任务枚举异常: {e}"))?
+        .map_err(|e| format!("删除任务异常: {e}"))
 }
 
 #[tauri::command]
@@ -3331,12 +3350,14 @@ tauri::Builder::default()
             recycle::init(data_dir.join("recycle-bin"))?;
             receipts::init(data_dir.join("deletion-receipts"))?;
             startup_tools::init(data_dir.join("system-tools"))?;
+            task_sched::init(data_dir.join("task-backups"))?;
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
 start_scan,
             scan_system_reserved,
             scan_scheduled_tasks,
+            remove_orphan_tasks,
             has_pending_scan,
             analyze_folder,
             find_duplicates,

@@ -7,6 +7,8 @@
 //! 不提供任何开关。真正的删除能力留给「卸载残留」这一类，且必须先导出 XML。
 
 use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::OnceLock;
 
 /// 一个计划任务的诊断结果。
 #[derive(Clone, Debug, Default, Serialize)]
@@ -185,6 +187,93 @@ pub fn probe_executable(raw: &str) -> Option<(&'static str, String)> {
     }
 }
 
+/// 当前进程是否以管理员身份运行。
+///
+/// 这个检查不是可选的礼貌提示，而是**回滚能力的先决条件**：
+/// 回滚要用 `RegisterTask` 把导出的 XML 注册回去，而实测未提权时该调用
+/// 直接返回 `0x80070005 拒绝访问`（两种登录类型都一样）。
+/// 也就是说，未提权时"删了但删错"没有退路，因此这种情况一律不允许删除。
+#[cfg(target_os = "windows")]
+pub fn is_elevated() -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Security::{
+        GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    };
+    use windows::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let mut token = HANDLE::default();
+        // 伪句柄 -1 表示当前进程
+        if OpenProcessToken(HANDLE(-1_isize as *mut _), TOKEN_QUERY, &mut token).is_err() {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut returned = 0_u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut core::ffi::c_void),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        )
+        .is_ok();
+        ok && elevation.TokenIsElevated != 0
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub fn is_elevated() -> bool {
+    false
+}
+
+/// 备份根目录，由 main 在启动时注入到 app_data_dir 下。
+static BACKUP_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// 删除残留前的备份根目录。
+pub fn init(root: PathBuf) -> Result<(), String> {
+    if BACKUP_ROOT.set(root.clone()).is_err() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&root).map_err(|e| format!("无法创建任务备份目录: {e}"))
+}
+
+fn backup_root() -> PathBuf {
+    BACKUP_ROOT
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("dsa-task-backups"))
+}
+
+/// 单个残留任务的删除结果。
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalItem {
+    pub path: String,
+    pub ok: bool,
+    /// 成功时是备份文件的绝对路径；失败时是拒绝或出错的原因。
+    pub message: String,
+    /// 删除后复查发现仍在，已用备份回滚。
+    pub rolled_back: bool,
+}
+
+/// 扫描结果：任务清单 + 当前进程能否执行删除。
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanResult {
+    pub elevated: bool,
+    pub items: Vec<ScheduledTaskItem>,
+}
+
+/// 一批残留任务的删除结果。
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemovalReport {
+    pub removed: usize,
+    pub failed: usize,
+    /// 本次备份所在目录。
+    pub backup_dir: String,
+    pub items: Vec<RemovalItem>,
+}
+
 #[cfg(target_os = "windows")]
 mod platform {
     use super::*;
@@ -194,7 +283,9 @@ mod platform {
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_MULTITHREADED,
     };
-    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler, TASK_STATE};
+    use windows::Win32::System::TaskScheduler::{
+        ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_LOGON_NONE, TASK_STATE,
+    };
 
     struct ComGuard;
     impl Drop for ComGuard {
@@ -337,10 +428,7 @@ mod platform {
 
     /// 枚举全部计划任务（含隐藏任务与所有子目录）。
     pub fn scan() -> Result<Vec<ScheduledTaskItem>, String> {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
-        let _guard = ComGuard;
+        let _guard = com_init();
 
         let service: ITaskService = unsafe {
             CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
@@ -367,6 +455,225 @@ mod platform {
         });
         Ok(out)
     }
+
+    /// 把完整任务路径拆成「所在文件夹」与「任务名」。
+    pub fn split_task_path(full: &str) -> (String, String) {
+        match full.rfind('\\') {
+            Some(index) if index > 0 => (full[..index].to_string(), full[index + 1..].to_string()),
+            _ => ("\\".to_string(), full.trim_start_matches('\\').to_string()),
+        }
+    }
+
+    /// 文件名里不能出现的字符换成下划线。
+    fn safe_file_name(name: &str) -> String {
+        name.chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+            .collect()
+    }
+
+    /// 初始化 COM 并返回自动反初始化的守卫。
+    ///
+    /// 任务计划的每个入口（枚举 / 注册 / 删除）都必须先调用它，
+    /// 否则 `CoCreateInstance` 会以 `0x800401F0 尚未调用 CoInitialize` 失败。
+    fn com_init() -> ComGuard {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        ComGuard
+    }
+
+    fn open_service() -> Result<ITaskService, String> {
+        let service: ITaskService = unsafe {
+            CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("连接任务计划服务失败: {e}"))?
+        };
+        unsafe {
+            let empty = VARIANT::default();
+            service
+                .Connect(&empty, &empty, &empty, &empty)
+                .map_err(|e| format!("连接任务计划服务失败: {e}"))?;
+        }
+        Ok(service)
+    }
+
+    /// 从备份 XML 还原一个任务。
+    ///
+    /// `TASK_LOGON_NONE` 表示「按 XML 里记录的 principal 注册」，不额外覆盖身份。
+    pub fn restore_from_xml(folder_path: &str, name: &str, xml: &str) -> Result<(), String> {
+        let _guard = com_init();
+        let service = open_service()?;
+        let folder = unsafe { service.GetFolder(&BSTR::from(folder_path)) }
+            .map_err(|e| format!("打开任务文件夹 {folder_path} 失败: {e}"))?;
+        unsafe {
+            folder
+                .RegisterTask(
+                    &BSTR::from(name),
+                    &BSTR::from(xml),
+                    TASK_CREATE_OR_UPDATE.0,
+                    &VARIANT::default(),
+                    &VARIANT::default(),
+                    TASK_LOGON_NONE,
+                    &VARIANT::default(),
+                )
+                .map_err(|e| format!("从备份注册任务失败: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// 删除一批**卸载残留**任务。
+    ///
+    /// 每一条都走同一套流程，任一步失败就跳过这一条、不影响其余：
+    /// 1. 重新确认它仍是残留（扫描与执行之间用户可能重装了软件）
+    /// 2. 用 `Xml()` 导出完整定义到备份目录
+    /// 3. `DeleteTask` 删除
+    /// 4. 复查确实消失；若还在，用备份回滚
+    pub fn remove_orphans(paths: &[String]) -> RemovalReport {
+        let _guard = com_init();
+        if !is_elevated() {
+            return RemovalReport {
+                removed: 0,
+                failed: paths.len(),
+                backup_dir: String::new(),
+                items: paths
+                    .iter()
+                    .map(|p| RemovalItem {
+                        path: p.clone(),
+                        ok: false,
+                        message: "需要以管理员身份运行：回滚依赖注册任务，未提权时无法保证可还原"
+                            .into(),
+                        rolled_back: false,
+                    })
+                    .collect(),
+            };
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let dir = backup_root().join(stamp.to_string());
+        let mut report = RemovalReport {
+            backup_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+
+        let service = match open_service() {
+            Ok(s) => s,
+            Err(err) => {
+                report.failed = paths.len();
+                report.items = paths
+                    .iter()
+                    .map(|p| RemovalItem {
+                        path: p.clone(),
+                        ok: false,
+                        message: err.clone(),
+                        rolled_back: false,
+                    })
+                    .collect();
+                return report;
+            }
+        };
+
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            report.failed = paths.len();
+            report.items = paths
+                .iter()
+                .map(|p| RemovalItem {
+                    path: p.clone(),
+                    ok: false,
+                    message: format!("无法创建备份目录: {e}"),
+                    rolled_back: false,
+                })
+                .collect();
+            return report;
+        }
+
+        for full in paths {
+            let (folder_path, name) = split_task_path(full);
+            let mut item = RemovalItem {
+                path: full.clone(),
+                ..Default::default()
+            };
+
+            let folder = match unsafe { service.GetFolder(&BSTR::from(folder_path.as_str())) } {
+                Ok(f) => f,
+                Err(e) => {
+                    item.message = format!("打开任务文件夹失败: {e}");
+                    report.failed += 1;
+                    report.items.push(item);
+                    continue;
+                }
+            };
+            let task = match unsafe { folder.GetTask(&BSTR::from(name.as_str())) } {
+                Ok(t) => t,
+                Err(e) => {
+                    item.message = format!("任务已不存在: {e}");
+                    report.failed += 1;
+                    report.items.push(item);
+                    continue;
+                }
+            };
+
+            // 第一步：重新确认它仍是残留。程序被装回来就拒绝删除。
+            let exe = first_executable(&task);
+            match probe_executable(&exe) {
+                Some(("orphan", _)) => {}
+                _ => {
+                    item.message = format!("程序已恢复，跳过：{exe}");
+                    report.failed += 1;
+                    report.items.push(item);
+                    continue;
+                }
+            }
+
+            // 第二步：导出备份。导出失败就不删。
+            let xml = match unsafe { task.Xml() } {
+                Ok(x) => x.to_string(),
+                Err(e) => {
+                    item.message = format!("导出任务定义失败，未删除: {e}");
+                    report.failed += 1;
+                    report.items.push(item);
+                    continue;
+                }
+            };
+            let file = dir.join(format!("{}.xml", safe_file_name(&name)));
+            if let Err(e) = std::fs::write(&file, &xml) {
+                item.message = format!("写入备份失败，未删除: {e}");
+                report.failed += 1;
+                report.items.push(item);
+                continue;
+            }
+            let backup_path = file.to_string_lossy().into_owned();
+
+            // 第三步：删除
+            if let Err(e) = unsafe { folder.DeleteTask(&BSTR::from(name.as_str()), 0) } {
+                item.message = format!("删除失败（备份在 {backup_path}）: {e}");
+                report.failed += 1;
+                report.items.push(item);
+                continue;
+            }
+
+            // 第四步：复查。还在就回滚，绝不报告成功。
+            if unsafe { folder.GetTask(&BSTR::from(name.as_str())) }.is_ok() {
+                let rollback = restore_from_xml(&folder_path, &name, &xml);
+                item.rolled_back = rollback.is_ok();
+                item.message = if rollback.is_ok() {
+                    format!("删除后复查仍存在，已回滚（备份在 {backup_path}）")
+                } else {
+                    format!("删除后复查仍存在，回滚失败（备份在 {backup_path}）")
+                };
+                report.failed += 1;
+                report.items.push(item);
+                continue;
+            }
+
+            item.ok = true;
+            item.message = backup_path;
+            report.removed += 1;
+            report.items.push(item);
+        }
+
+        report
+    }
 }
 
 fn category_label(category: &str) -> &'static str {
@@ -384,7 +691,7 @@ fn category_label(category: &str) -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-pub use platform::scan;
+pub use platform::{remove_orphans, restore_from_xml, scan, split_task_path};
 
 #[cfg(test)]
 mod tests {
@@ -457,6 +764,123 @@ mod tests {
         assert!(probe_executable(&exe.to_string_lossy()).is_none());
     }
 
+    #[test]
+    fn splits_task_path() {
+        assert_eq!(
+            split_task_path("\\ASUS\\AcPowerNotification"),
+            ("\\ASUS".to_string(), "AcPowerNotification".to_string())
+        );
+        assert_eq!(
+            split_task_path("\\Microsoft\\Windows\\Defrag\\ScheduledDefrag"),
+            ("\\Microsoft\\Windows\\Defrag".to_string(), "ScheduledDefrag".to_string())
+        );
+        // 根层任务
+        assert_eq!(
+            split_task_path("\\StartCN"),
+            ("\\".to_string(), "StartCN".to_string())
+        );
+    }
+
+    /// 未提权时必须整批拒绝，而不是"试着删删看"。
+    #[test]
+    fn refuses_removal_without_elevation() {
+        if is_elevated() {
+            eprintln!("[gate] 当前已提权，本用例不适用");
+            return;
+        }
+        let report = remove_orphans(&["\\dsa_definitely_not_a_task".to_string()]);
+        assert_eq!(report.removed, 0, "未提权时不应删除任何项");
+        assert_eq!(report.failed, 1);
+        assert!(
+            report.items[0].message.contains("管理员"),
+            "拒绝理由应说明需要管理员权限: {}",
+            report.items[0].message
+        );
+        eprintln!("[gate] 未提权拦截生效: {}", report.items[0].message);
+    }
+
+    /// 真实往返：在任务计划里造一个「指向不存在程序」的任务，
+    /// 走完整的「识别 → 导出 → 删除 → 复查 → 还原」流程。
+    #[test]
+    #[ignore]
+    fn orphan_task_round_trip() {
+        let name = format!("dsa_roundtrip_{}", std::process::id());
+        let full = format!("\\{name}");
+        let user = {
+            let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+            let account = std::env::var("USERNAME").unwrap_or_default();
+            if domain.is_empty() {
+                account
+            } else {
+                format!("{domain}\\{account}")
+            }
+        };
+
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>dsa round-trip probe</Description></RegistrationInfo>
+  <Triggers />
+  <Principals><Principal id="Author"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>true</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>true</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>false</StartWhenAvailable><RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><IdleSettings><StopOnIdleEnd>true</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings><AllowStartOnDemand>true</AllowStartOnDemand><Enabled>false</Enabled><Hidden>false</Hidden><RunOnlyIfIdle>false</RunOnlyIfIdle><WakeToRun>false</WakeToRun><ExecutionTimeLimit>PT72H</ExecutionTimeLimit><Priority>7</Priority></Settings>
+  <Actions Context="Author"><Exec><Command>C://__dsa_missing_program__//probe.exe</Command></Exec></Actions>
+</Task>"#
+        );
+
+        // 0) 注册假任务
+        restore_from_xml("\\", &name, &xml).expect("应能注册测试任务");
+
+        // 1) 扫描应识别为「卸载残留」
+        let before = scan().expect("枚举应成功");
+        let found = before
+            .iter()
+            .find(|i| i.path == full)
+            .unwrap_or_else(|| panic!("扫描应包含 {full}"));
+        assert_eq!(found.category, "orphan", "应识别为卸载残留: {found:?}");
+        eprintln!("[rt] 识别正确: {} | {}", found.path, found.reason);
+
+        // 2) 删除
+        let report = remove_orphans(&[full.clone()]);
+        eprintln!(
+            "[rt] removed={} failed={} backup_dir={}",
+            report.removed, report.failed, report.backup_dir
+        );
+        for item in &report.items {
+            eprintln!("[rt] {} ok={} {}", item.path, item.ok, item.message);
+        }
+        assert_eq!(report.removed, 1, "应删除 1 项");
+        assert_eq!(report.failed, 0, "不应有失败");
+
+        // 3) 复查确实消失
+        let after = scan().expect("枚举应成功");
+        assert!(
+            !after.iter().any(|i| i.path == full),
+            "删除后不应再出现在列表里"
+        );
+
+        // 4) 备份文件应真实存在且内容可解析
+        let backup = report.items[0].message.clone();
+        let saved = std::fs::read_to_string(&backup).expect("备份文件应可读");
+        assert!(saved.contains("dsa round-trip probe"), "备份应是该任务的 XML");
+        eprintln!("[rt] 备份大小 {} 字节", saved.len());
+
+        // 5) 用备份还原
+        restore_from_xml("\\", &name, &saved).expect("应能从备份还原");
+        let restored = scan().expect("枚举应成功");
+        assert!(
+            restored.iter().any(|i| i.path == full),
+            "还原后应重新出现在列表里"
+        );
+        eprintln!("[rt] 还原成功，往返闭环");
+
+        // 6) 清理测试任务
+        let cleanup = remove_orphans(&[full.clone()]);
+        assert_eq!(cleanup.removed, 1, "测试任务应被清掉");
+        let final_list = scan().expect("枚举应成功");
+        assert!(!final_list.iter().any(|i| i.path == full), "测试任务不应残留");
+        eprintln!("[rt] 测试任务已清理");
+    }
+
     /// 实测本机任务分布。`cargo test --bins task_sched -- --ignored --nocapture`
     #[test]
     #[ignore]
@@ -466,7 +890,7 @@ mod tests {
         for item in &items {
             *by_cat.entry(item.category.as_str()).or_default() += 1;
         }
-        eprintln!("[tasks] 总数={}", items.len());
+        eprintln!("[tasks] 提权={} 总数={}", is_elevated(), items.len());
         for (k, v) in &by_cat {
             eprintln!("[tasks] {k}: {v}");
         }

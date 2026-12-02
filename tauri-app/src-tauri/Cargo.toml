@@ -30,6 +30,7 @@ winreg = "0.55"
 # 固定 0.61 以复用依赖树中已有的 windows 0.61.3，避免引入重复版本的完整编译。
 windows = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Security",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Variant",
