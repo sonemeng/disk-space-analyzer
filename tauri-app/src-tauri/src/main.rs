@@ -13,6 +13,7 @@ mod receipts;
 mod recycle;
 mod registry;
 mod services;
+mod system_reserved;
 mod startup_tools;
 mod tool_ai_rules;
 mod win_cmd;
@@ -2642,6 +2643,16 @@ fn clean_toolai_path(
     result
 }
 
+/// 扫描系统盘隐性占用（休眠/页面/交换文件、还原点、WinSxS）。
+///
+/// 只读：任何修改动作都不代执行，由用户按提示的官方命令自行操作。
+#[tauri::command]
+async fn scan_system_reserved() -> Result<Vec<system_reserved::ReservedItem>, String> {
+    tauri::async_runtime::spawn_blocking(system_reserved::scan)
+        .await
+        .map_err(|e| format!("系统占用扫描异常: {e}"))
+}
+
 #[tauri::command]
 async fn clean_items(
     app: AppHandle,
@@ -3315,6 +3326,7 @@ tauri::Builder::default()
         })
         .invoke_handler(tauri::generate_handler![
 start_scan,
+            scan_system_reserved,
             has_pending_scan,
             analyze_folder,
             find_duplicates,

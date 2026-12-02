@@ -161,6 +161,15 @@ interface CleanupResult {
   /** 未能删除的条目及原因（被占用时会带进程名） */
   blockers?: BlockerInfo[]
 }
+interface ReservedItem {
+  id: string
+  name: string
+  path: string
+  bytes: number | null
+  status: 'ok' | 'absent' | 'needs_admin' | 'unsupported' | string
+  hint: string
+  command?: string | null
+}
 interface BlockerInfo {
   path: string
   reason: string
@@ -314,8 +323,10 @@ const cleanupDetailsLoading = ref(false)
 /** 上一批删除中未能处理的条目，供用户查看原因 */
 const lastBlockers = ref<BlockerInfo[]>([])
 const showBlockers = ref(false)
+/** 系统盘隐性占用扫描结果 */
+const reservedItems = ref<ReservedItem[]>([])
 const page = ref<'overview' | 'cleanup' | 'files' | 'insights' | 'media' | 'registry' | 'tools'>('overview')
-const toolsTab = ref<'startup' | 'ports' | 'services' | 'processes' | 'recycle'>('startup')
+const toolsTab = ref<'startup' | 'ports' | 'services' | 'processes' | 'recycle' | 'reserved'>('startup')
 /** 回收站索引健康：孤儿 $I 会让资源管理器打开回收站卡死 */
 const recycleHealth = ref<RecycleHealth | null>(null)
 const recycleHealthLoading = ref(false)
@@ -2248,6 +2259,32 @@ async function copyReceipts() {
   }
 }
 
+async function loadSystemReserved() {
+  if (!isTauri) return
+  toolsBusy.value = 'reserved'
+  try {
+    reservedItems.value = await invoke<ReservedItem[]>('scan_system_reserved')
+  } catch (value) { handleError(value) }
+  finally { if (toolsBusy.value === 'reserved') toolsBusy.value = '' }
+}
+
+function reservedStatusLabel(status: string): string {
+  switch (status) {
+    case 'ok': return '已读取'
+    case 'absent': return '未启用'
+    case 'needs_admin': return '需管理员'
+    case 'unsupported': return '需另分析'
+    default: return status
+  }
+}
+
+async function copyReservedCommand(command: string) {
+  try {
+    await navigator.clipboard.writeText(command)
+    showNotice(`已复制：${command}`)
+  } catch { showNotice(command) }
+}
+
 async function loadRecycleHealth() {
   if (!isTauri) {
     recycleHealth.value = { drives: [], totalOrphans: 0, totalOrphanBytes: 0 }
@@ -3182,6 +3219,7 @@ watch(page, (p) => {
             <button :class="{ active: toolsTab === 'services' }" @click="toolsTab = 'services'; loadServices()"><span class="tools-nav-icon"><Server :size="18" /></span><span class="tools-nav-copy"><b>系统服务</b><small>实时负载与启停控制</small></span><ChevronRight :size="15" /></button>
             <button :class="{ active: toolsTab === 'processes' }" @click="toolsTab = 'processes'; loadProcesses()"><span class="tools-nav-icon"><AppWindow :size="18" /></span><span class="tools-nav-copy"><b>进程管理</b><small>CPU / 内存实时视图</small></span><ChevronRight :size="15" /></button>
             <button :class="{ active: toolsTab === 'recycle' }" @click="toolsTab = 'recycle'; loadRecycleHealth()"><span class="tools-nav-icon"><ShieldCheck :size="18" /></span><span class="tools-nav-copy"><b>回收站索引</b><small>数据与索引配对检查</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'reserved' }" @click="toolsTab = 'reserved'; loadSystemReserved()"><span class="tools-nav-icon"><HardDrive :size="18" /></span><span class="tools-nav-copy"><b>系统占用</b><small>休眠 / 页面文件 / 还原点</small></span><ChevronRight :size="15" /></button>
           </nav>
 
           <template v-if="toolsTab === 'startup'">
@@ -3288,6 +3326,29 @@ watch(page, (p) => {
                 </div>
               </template>
               <p class="panel-footnote">启动/停止服务需管理员权限。</p>
+            </section>
+          </template>
+
+          <template v-else-if="toolsTab === 'reserved'">
+            <section class="panel">
+              <div class="panel-heading">
+                <div><span class="panel-kicker">SYSTEM</span><h2>系统盘隐性占用</h2></div>
+                <button class="button ghost" :disabled="toolsBusy === 'reserved'" @click="loadSystemReserved()"><RefreshCw :size="15" :class="{ spin: toolsBusy === 'reserved' }" /> 刷新</button>
+              </div>
+              <div v-if="!reservedItems.length" class="empty-state"><LoaderCircle v-if="toolsBusy === 'reserved'" :size="26" class="spin" /><p v-else>点击右上「刷新」读取</p></div>
+              <div v-else class="reserved-list">
+                <div v-for="item in reservedItems" :key="item.id" class="reserved-row">
+                  <div class="reserved-main">
+                    <b>{{ item.name }}</b>
+                    <small v-if="item.path" class="mono dim" :title="item.path">{{ item.path }}</small>
+                    <small v-else class="dim">{{ item.hint }}</small>
+                  </div>
+                  <strong class="reserved-size">{{ item.bytes !== null ? formatSize(item.bytes) : '—' }}</strong>
+                  <span class="reserved-status" :class="item.status">{{ reservedStatusLabel(item.status) }}</span>
+                  <button v-if="item.command" class="text-button" :title="item.command" @click="copyReservedCommand(item.command)">复制命令</button>
+                  <span v-else class="reserved-noop" />
+                </div>
+              </div>
             </section>
           </template>
 
@@ -4475,6 +4536,19 @@ watch(page, (p) => {
 .blocker-list>div:last-child{border:0}
 .blocker-path{font-size:10px;color:#344054;word-break:break-all}
 .blocker-list em{font-size:10px;color:#9a3412;font-style:normal}
+/* 系统盘隐性占用 */
+.reserved-list{display:grid;gap:0}
+.reserved-row{display:grid;grid-template-columns:minmax(0,1fr) auto auto 82px;align-items:center;gap:12px;padding:11px 2px;border-bottom:1px solid #edf0f2}
+.reserved-row:last-child{border-bottom:0}
+.reserved-main{min-width:0}
+.reserved-main b{display:block;font-size:11px;color:#1d2939}
+.reserved-main small{display:block;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.reserved-size{font-size:13px;color:#1d2939;white-space:nowrap}
+.reserved-status{font-size:9px;padding:2px 7px;border-radius:3px;background:#e5f5ef;color:#218b68;white-space:nowrap}
+.reserved-status.absent{background:#f2f4f7;color:#667085}
+.reserved-status.needs_admin{background:#fbf1dc;color:#94620d}
+.reserved-status.unsupported{background:#e7f0fb;color:#3475b8}
+.reserved-noop{display:block}
 .receipt-dialog{width:min(620px,100%);max-height:82vh;display:flex;flex-direction:column}
 .receipt-actions{display:flex;justify-content:flex-end}
 .receipt-list{overflow:auto;margin-top:8px;border:1px solid #e4e7eb;border-radius:6px}
