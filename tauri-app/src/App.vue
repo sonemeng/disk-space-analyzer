@@ -54,6 +54,7 @@ import {
   X,
 } from '@lucide/vue'
 import MediaCenter from './MediaCenter.vue'
+import TreemapChart from './components/TreemapChart.vue'
 import RegistryCleaner from './RegistryCleaner.vue'
 import {
   appendActivity,
@@ -333,6 +334,8 @@ const recycleHealthLoading = ref(false)
 const purgeArmed = ref(false)
 const analysisTab = ref<'duplicates' | 'history' | 'age' | 'attribution' | 'types' | 'actions'>('duplicates')
 const fileTab = ref<'directories' | 'files' | 'types'>('directories')
+/** 目录排行的展示形态：列表更精确，方块图更直观 */
+const dirViewMode = ref<'list' | 'chart'>('list')
 const attributionFocus = ref<'regions' | 'projects'>('regions')
 const query = ref('')
 const fileSizeFilter = ref<'all' | '100mb' | '500mb' | '1gb'>('all')
@@ -3730,6 +3733,7 @@ watch(page, (p) => {
           <div class="result-toolbar">
             <div class="tabs">
               <button :class="{ active: fileTab === 'directories' }" @click="fileTab = 'directories'">目录排行 <span>{{ result.directories.length }}</span></button>
+              <span v-if="fileTab === 'directories'" class="view-toggle"><button type="button" :class="{ active: dirViewMode === 'list' }" title="列表" @click="dirViewMode = 'list'">列表</button><button type="button" :class="{ active: dirViewMode === 'chart' }" title="方块图" @click="dirViewMode = 'chart'">图表</button></span>
               <button :class="{ active: fileTab === 'files' }" @click="fileTab = 'files'">大文件 <span>{{ result.largeFiles.length }}</span></button>
               <button :class="{ active: fileTab === 'types' }" @click="fileTab = 'types'">按类型 <span>{{ fileTypeGroups.length }}</span></button>
             </div>
@@ -3778,7 +3782,11 @@ watch(page, (p) => {
               <button type="button" class="button primary compact" :disabled="!selectedFilePaths.length || recyclingFiles" @click="requestRecycleFiles('files')"><Recycle :size="14" /> 回收站 · {{ selectedFilePaths.length }}</button>
             </div>
           </div>
-          <div v-if="fileTab === 'directories'" class="table-wrap"><table><thead><tr><th class="rank">#</th><th>目录</th><th>大小</th><th>已用占比</th><th>文件 / 子目录</th><th class="open-col">操作</th></tr></thead><tbody><tr v-for="(item, index) in filteredDirectories" :key="item.path" @dblclick="analyzeFolder(item.path)"><td class="rank">{{ index + 1 }}</td><td><div class="path-cell"><FolderOpen :size="18" /><div><b>{{ item.name }}</b><span :title="item.path">{{ item.path }}</span></div></div></td><td><strong>{{ formatSize(item.size) }}</strong></td><td><div class="share"><span>{{ currentUsage?.used ? (item.size / currentUsage.used * 100).toFixed(1) : '0.0' }}%</span><i><em :class="{ warm: currentUsage?.used && item.size / currentUsage.used > .05, hot: currentUsage?.used && item.size / currentUsage.used > .1 }" :style="{ width: `${item.size / maxDirectorySize * 100}%` }" /></i></div></td><td class="muted">{{ formatCount(item.fileCount) }} / {{ formatCount(item.dirCount) }}</td><td><div class="table-actions"><button class="icon-button" title="分析此文件夹" @click="analyzeFolder(item.path)"><FolderSearch :size="16" /></button><button class="icon-button" title="在资源管理器中打开" @click="openPath(item.path)"><ExternalLink :size="16" /></button></div></td></tr></tbody></table><div v-if="!filteredDirectories.length" class="no-matches">没有匹配的目录</div></div>
+          <div v-if="fileTab === 'directories' && dirViewMode === 'chart'" class="panel treemap-panel">
+            <div class="panel-heading"><div><span class="panel-kicker">面积即占用</span><h2>目录占用分布</h2></div><small>点击方块在资源管理器中打开</small></div>
+            <TreemapChart :items="filteredDirectories" @select="openPath($event)" />
+          </div>
+          <div v-if="fileTab === 'directories' && dirViewMode === 'list'" class="table-wrap"><table><thead><tr><th class="rank">#</th><th>目录</th><th>大小</th><th>已用占比</th><th>文件 / 子目录</th><th class="open-col">操作</th></tr></thead><tbody><tr v-for="(item, index) in filteredDirectories" :key="item.path" @dblclick="analyzeFolder(item.path)"><td class="rank">{{ index + 1 }}</td><td><div class="path-cell"><FolderOpen :size="18" /><div><b>{{ item.name }}</b><span :title="item.path">{{ item.path }}</span></div></div></td><td><strong>{{ formatSize(item.size) }}</strong></td><td><div class="share"><span>{{ currentUsage?.used ? (item.size / currentUsage.used * 100).toFixed(1) : '0.0' }}%</span><i><em :class="{ warm: currentUsage?.used && item.size / currentUsage.used > .05, hot: currentUsage?.used && item.size / currentUsage.used > .1 }" :style="{ width: `${item.size / maxDirectorySize * 100}%` }" /></i></div></td><td class="muted">{{ formatCount(item.fileCount) }} / {{ formatCount(item.dirCount) }}</td><td><div class="table-actions"><button class="icon-button" title="分析此文件夹" @click="analyzeFolder(item.path)"><FolderSearch :size="16" /></button><button class="icon-button" title="在资源管理器中打开" @click="openPath(item.path)"><ExternalLink :size="16" /></button></div></td></tr></tbody></table><div v-if="!filteredDirectories.length" class="no-matches">没有匹配的目录</div></div>
           <div v-else-if="fileTab === 'files'" class="table-wrap"><table><thead><tr><th class="check-col"></th><th class="rank">#</th><th>文件</th><th>大小</th><th>修改</th><th>位置</th><th class="open-col"></th></tr></thead><tbody><tr v-for="(item, index) in filteredFiles" :key="item.path" :class="{ selected: selectedFilePaths.includes(item.path) }" @dblclick="openPath(item.path, true)"><td><button type="button" class="check-button" :class="{ checked: selectedFilePaths.includes(item.path) }" @click.stop="toggleFileSelection(item.path)"><Check v-if="selectedFilePaths.includes(item.path)" :size="13" /></button></td><td class="rank">{{ index + 1 }}</td><td><div class="path-cell file"><FileText :size="18" /><div><b>{{ item.name }}</b></div></div></td><td><strong>{{ formatSize(item.size) }}</strong></td><td class="muted">{{ item.modifiedDays == null ? '—' : `${item.modifiedDays} 天` }}</td><td class="muted path-text" :title="item.path">{{ item.path }}</td><td><button class="icon-button" title="在资源管理器中定位" @click.stop="openPath(item.path, true)"><ExternalLink :size="16" /></button></td></tr></tbody></table><div v-if="!filteredFiles.length" class="no-matches">没有符合筛选条件的大文件</div></div>
         </section>
         <section v-else class="empty-state"><div class="empty-visual"><FolderSearch :size="42" /></div><h2>选择一个文件夹开始分析</h2><p>查看指定目录内各子项的真实占用。</p><div class="empty-actions"><button class="button primary" @click="chooseFolder"><FolderOpen :size="17" /> 选择文件夹</button><button class="button secondary" @click="page = 'overview'; startScan()"><Play :size="17" fill="currentColor" /> 扫描整个磁盘</button></div></section>
@@ -4549,6 +4557,12 @@ watch(page, (p) => {
 .reserved-status.needs_admin{background:#fbf1dc;color:#94620d}
 .reserved-status.unsupported{background:#e7f0fb;color:#3475b8}
 .reserved-noop{display:block}
+/* 目录排行视图切换 */
+.view-toggle{display:inline-flex;gap:2px;margin-left:8px;align-self:center}
+.view-toggle button{border:0;background:transparent;color:#7d8896;font-size:10px;padding:2px 8px;border-radius:4px}
+.view-toggle button.active{background:#eef1f4;color:#1d2939;font-weight:650}
+.treemap-panel{margin-bottom:14px}
+.treemap-panel .panel-heading{margin-bottom:12px}
 .receipt-dialog{width:min(620px,100%);max-height:82vh;display:flex;flex-direction:column}
 .receipt-actions{display:flex;justify-content:flex-end}
 .receipt-list{overflow:auto;margin-top:8px;border:1px solid #e4e7eb;border-radius:6px}
