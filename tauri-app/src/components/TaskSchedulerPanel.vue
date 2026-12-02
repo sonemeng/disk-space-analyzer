@@ -19,6 +19,8 @@ interface TaskItem {
   reason: string
   nextRun: string
   lastResult: number
+  /** 后端已按 SCHED_S_* 状态码过滤，前端不要再自行判定 */
+  lastOk: boolean
 }
 
 const items = ref<TaskItem[]>([])
@@ -66,7 +68,7 @@ const counts = computed(() => {
   const third = items.value.filter((item) =>
     ['orphan', 'broken', 'third_party'].includes(item.category),
   ).length
-  const failed = items.value.filter((item) => item.lastResult !== 0).length
+  const failed = items.value.filter((item) => !item.lastOk).length
   return { total: items.value.length, suspect, third, system: items.value.length - third, failed }
 })
 
@@ -195,7 +197,7 @@ onMounted(load)
           <div v-if="expanded === item.path" class="task-detail">
             <div><span>动作程序</span><em>{{ item.exe || '无独立程序' }}</em></div>
             <div><span>分类依据</span><em>{{ item.reason }}</em></div>
-            <div v-if="item.lastResult !== 0" class="fail">
+            <div v-if="!item.lastOk" class="fail">
               <AlertTriangle :size="13" /><span>上次运行返回码</span>
               <em>{{ item.lastResult }}（0x{{ item.lastResult.toString(16).toUpperCase() }}）</em>
             </div>

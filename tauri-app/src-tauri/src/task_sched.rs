@@ -25,8 +25,10 @@ pub struct ScheduledTaskItem {
     pub reason: String,
     /// 下次运行时间 `YYYY-MM-DD HH:MM`；没有下一次则为空。
     pub next_run: String,
-    /// 上次运行返回码，0 表示成功。
+    /// 上次运行返回码原值，供显示。
     pub last_result: u32,
+    /// 上次运行是否算失败。判定规则见 `is_real_failure`。
+    pub last_ok: bool,
 }
 
 /// 按任务路径归类。只看路径，不猜意图。
@@ -102,6 +104,22 @@ fn expand_env(raw: &str) -> String {
         }
     }
     text
+}
+
+/// 任务返回码是否算「真的失败」。
+///
+/// 任务计划服务除了 0 之外还有一串 `SCHED_S_*` 状态码，它们表示
+/// 「正在运行 / 从未运行 / 已被禁用 / 没有下一次」这类正常状态，不是错误。
+/// 只看 `!= 0` 会把它们全算成失败——本机实测因此误报 110 条。
+fn is_real_failure(code: u32) -> bool {
+    match code {
+        0 => false,
+        // 0x41300 READY / 0x41301 RUNNING / 0x41302 DISABLED /
+        // 0x41303 HAS_NOT_RUN / 0x41304 NO_MORE_RUNS /
+        // 0x41305 NOT_SCHEDULED / 0x41306 TERMINATED / 0x41307 NO_TRIGGERS
+        0x41300..=0x41307 => false,
+        _ => true,
+    }
 }
 
 /// OLE 自动化日期 → `YYYY-MM-DD HH:MM`。
@@ -271,6 +289,7 @@ mod platform {
             .map(ole_date_to_text)
             .unwrap_or_default();
         let last_result = unsafe { task.LastTaskResult() }.unwrap_or(0) as u32;
+        let last_ok = !is_real_failure(last_result);
 
         ScheduledTaskItem {
             path,
@@ -281,6 +300,7 @@ mod platform {
             reason,
             next_run,
             last_result,
+            last_ok,
         }
     }
 
@@ -404,6 +424,19 @@ mod tests {
     }
 
     #[test]
+    fn status_codes_are_not_failures() {
+        // SCHED_S_* 是状态，不是错误
+        assert!(!is_real_failure(0));
+        assert!(!is_real_failure(0x41301), "正在运行不是失败");
+        assert!(!is_real_failure(0x41303), "从未运行不是失败");
+        assert!(!is_real_failure(0x41306), "被终止不是失败");
+        // 真正的失败码
+        assert!(is_real_failure(0x1));
+        assert!(is_real_failure(0x8004_EE04));
+        assert!(is_real_failure(0xC000_013A));
+    }
+
+    #[test]
     fn converts_ole_date() {
         // 45000.5 = 2023-03-15 12:00（OLE 日期的公开基准点）
         assert_eq!(ole_date_to_text(45_000.5), "2023-03-15 12:00");
@@ -439,6 +472,18 @@ mod tests {
         }
         for item in items.iter().filter(|i| i.category == "orphan" || i.category == "broken") {
             eprintln!("[tasks] 可疑 {} | {} | {}", item.path, item.exe, item.reason);
+        }
+        let failed: Vec<_> = items.iter().filter(|i| !i.last_ok).collect();
+        eprintln!("[tasks] 真实失败: {}", failed.len());
+        for item in failed.iter().take(8) {
+            eprintln!(
+                "[tasks] 失败 0x{:X} | {} | exe={}",
+                item.last_result, item.path, item.exe
+            );
+        }
+        // 抽样看下次运行时间是否合理（不是 1970 也不是 2070）
+        for item in items.iter().filter(|i| !i.next_run.is_empty()).take(4) {
+            eprintln!("[tasks] 下次 {} | {}", item.next_run, item.path);
         }
         // 人工核对分类是否合理：非 system 类逐条打印
         for item in items.iter().filter(|i| i.category != "system") {
