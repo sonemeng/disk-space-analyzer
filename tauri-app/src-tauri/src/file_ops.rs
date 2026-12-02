@@ -95,6 +95,8 @@ pub struct DeleteOutcome {
     pub failed: u64,
     /// 成功处理的字节数。回收站模式下不代表磁盘空间已释放。
     pub bytes: u64,
+    /// 未能处理的顶层路径（上限 200，供后续查占用进程）。
+    pub failed_paths: Vec<PathBuf>,
     /// 是否被取消。
     ///
     /// 取消能力已在 `PreDeleteItem` 回调中实现（置位 cancel 即中止后续项），
@@ -569,6 +571,7 @@ where
     let start = Instant::now();
     let mut done_files = 0_u64;
     let mut failed = 0_u64;
+    let mut native_failed: Vec<PathBuf> = Vec::new();
     let mut last_emit: u128 = 0;
     let mut aborted = false;
 
@@ -585,68 +588,6 @@ where
             .map(|m| m.is_dir())
             .unwrap_or(false);
 
-        let mut handle_entries = |entries: &mut dyn Iterator<Item = (PathBuf, bool)>,
-                                  chunk: &mut Vec<PathBuf>,
-                                  done_files: &mut u64,
-                                  failed: &mut u64,
-                                  last_emit: &mut u128|
-         -> bool {
-            let mut stopped = false;
-            for (path, is_dir) in entries {
-                if cancel.load(Ordering::SeqCst) {
-                    stopped = true;
-                    break;
-                }
-                if is_dir {
-                    // 目录内部必须先清空：把攒着的文件先删掉
-                    if !chunk.is_empty() {
-                        let (ok, bad) = parallel_delete_files(chunk, worker_cap);
-                        *done_files += ok;
-                        *failed += bad;
-                        chunk.clear();
-                    }
-                    if let Err(e) = std::fs::remove_dir(&path) {
-                        *failed += 1;
-                        if *failed <= 5 {
-                            eprintln!("[delete] 原生删除目录失败 {}: {e}", path.display());
-                        }
-                    }
-                } else {
-                    chunk.push(path);
-                    if chunk.len() >= CHUNK_FILES {
-                        let (ok, bad) = parallel_delete_files(chunk, worker_cap);
-                        *done_files += ok;
-                        *failed += bad;
-                        chunk.clear();
-                        let elapsed = start.elapsed().as_millis();
-                        if elapsed.saturating_sub(*last_emit) >= EMIT_INTERVAL.as_millis() {
-                            *last_emit = elapsed;
-                            emit(DeleteProgress {
-                                mode: "permanent",
-                                phase: "delete",
-                                done_items: *done_files,
-                                total_items: total_files.max(1),
-                                done_bytes: 0,
-                                total_bytes,
-                                work_total: 0,
-                                work_sofar: 0,
-                                current_path: String::new(),
-                            });
-                        }
-                    }
-                }
-            }
-            stopped
-        };
-
-        if !is_dir {
-            let mut one = std::iter::once((root.clone(), false));
-            if handle_entries(&mut one, &mut chunk, &mut done_files, &mut failed, &mut last_emit) {
-                aborted = true;
-                break;
-            }
-            continue;
-        }
 
         // 不用 contents_first：它要把整棵子树缓存下来才能保证后序输出，
         // 2 万文件的单目录会因此吃掉几十 MB。改为前序遍历 + 记录目录，
@@ -672,9 +613,10 @@ where
             } else {
                 chunk.push(path);
                 if chunk.len() >= CHUNK_FILES {
-                    let (ok, bad) = parallel_delete_files(&chunk, worker_cap);
+                    let (ok, bad, mut bad_paths) = parallel_delete_files(&chunk, worker_cap);
                     done_files += ok;
                     failed += bad;
+                    native_failed.append(&mut bad_paths);
                     chunk.clear();
                     let elapsed = start.elapsed().as_millis();
                     if elapsed.saturating_sub(last_emit) >= EMIT_INTERVAL.as_millis() {
@@ -705,6 +647,7 @@ where
             }
             if let Err(e) = std::fs::remove_dir(dir) {
                 failed += 1;
+                native_failed.push(dir.clone());
                 if failed <= 5 {
                     eprintln!("[delete] 原生删除目录失败 {}: {e}", dir.display());
                 }
@@ -717,9 +660,10 @@ where
     }
 
     if !chunk.is_empty() {
-        let (ok, bad) = parallel_delete_files(&chunk, worker_cap);
+        let (ok, bad, mut bad_paths) = parallel_delete_files(&chunk, worker_cap);
         done_files += ok;
         failed += bad;
+        native_failed.append(&mut bad_paths);
     }
 
     let bytes_final = if total_files > 0 {
@@ -745,6 +689,7 @@ where
         failed,
         bytes: bytes_final,
         aborted,
+        failed_paths: native_failed,
     })
 }
 
@@ -752,32 +697,43 @@ where
 const CHUNK_FILES: usize = 4_000;
 
 /// 把一个块内的文件并行删掉。每线程内部再按 HANDLE_BATCH 攒句柄。
-fn parallel_delete_files(files: &[PathBuf], cap: Option<usize>) -> (u64, u64) {
+fn parallel_delete_files(files: &[PathBuf], cap: Option<usize>) -> (u64, u64, Vec<PathBuf>) {
     if files.is_empty() {
-        return (0, 0);
+        return (0, 0, Vec::new());
     }
     let workers = configure_workers(files.len(), cap);
     let group = files.len().div_ceil(workers).max(1);
     let ok = AtomicU64::new(0);
     let bad = AtomicU64::new(0);
 
-    std::thread::scope(|scope| {
+    let failed_lists: Vec<Vec<PathBuf>> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
         for slice in files.chunks(group) {
             let (ok, bad) = (&ok, &bad);
-            scope.spawn(move || {
+            handles.push(scope.spawn(move || {
+                let mut local_failed = Vec::new();
                 for batch in slice.chunks(HANDLE_BATCH) {
                     let refs: Vec<&PathBuf> = batch.iter().collect();
-                    let mut handles: Vec<DeleteOnClose> = Vec::with_capacity(refs.len());
-                    let opened = open_batch_delete_on_close(&refs, &mut handles);
-                    drop(handles);
+                    let mut del: Vec<DeleteOnClose> = Vec::with_capacity(refs.len());
+                    let opened = open_batch_delete_on_close(&refs, &mut del, &mut local_failed);
+                    drop(del);
                     ok.fetch_add(opened, Ordering::Relaxed);
                     bad.fetch_add(batch.len() as u64 - opened, Ordering::Relaxed);
                 }
-            });
+                local_failed
+            }));
         }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
     });
 
-    (ok.load(Ordering::Relaxed), bad.load(Ordering::Relaxed))
+    (
+        ok.load(Ordering::Relaxed),
+        bad.load(Ordering::Relaxed),
+        failed_lists.into_iter().flatten().take(200).collect(),
+    )
 }
 
 /// 只数文件个数，不保留路径。用于进度分母，内存 O(1)。
@@ -816,7 +772,11 @@ const FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 ///
 /// 比逐个 `DeleteFileW` 更快的原因：打开与删除按批重叠，
 /// 减少用户态/内核态往返的串行等待。句柄一 drop 就触发删除。
-fn open_batch_delete_on_close(paths: &[&PathBuf], handles: &mut Vec<DeleteOnClose>) -> u64 {
+fn open_batch_delete_on_close(
+    paths: &[&PathBuf],
+    handles: &mut Vec<DeleteOnClose>,
+    failed_out: &mut Vec<PathBuf>,
+) -> u64 {
     let mut opened = 0_u64;
     for path in paths {
         let result = std::fs::OpenOptions::new()
@@ -833,6 +793,8 @@ fn open_batch_delete_on_close(paths: &[&PathBuf], handles: &mut Vec<DeleteOnClos
                 // 打不开（只读 / 占用 / 权限）→ 退回单文件删除路径
                 if remove_one_file(path).is_ok() {
                     opened += 1;
+                } else {
+                    failed_out.push((*path).clone());
                 }
             }
         }
@@ -1191,6 +1153,7 @@ where
         failed: failed_paths.len() as u64,
         bytes: bytes_v,
         aborted: aborted_final,
+        failed_paths,
     })
 }
 
@@ -1299,6 +1262,7 @@ where
             failed: enqueue_failed,
             bytes: 0,
             aborted: false,
+            failed_paths: Vec::new(),
         });
     }
 
@@ -1375,6 +1339,7 @@ where
         failed,
         bytes,
         aborted,
+        failed_paths: Vec::new(),
     })
 }
 

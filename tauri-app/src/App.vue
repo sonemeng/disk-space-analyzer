@@ -158,6 +158,15 @@ interface CleanupResult {
   skippedHot: number
   /** 用户中途中止：已处理的项保留，未处理的不再执行 */
   aborted?: boolean
+  /** 未能删除的条目及原因（被占用时会带进程名） */
+  blockers?: BlockerInfo[]
+}
+interface BlockerInfo {
+  path: string
+  reason: string
+  process?: string | null
+  pid: number
+  detail: string
 }
 interface RecycleStoredItem { original: string; bin: string }
 interface RecycleEntry {
@@ -302,6 +311,9 @@ const loadingDrives = ref(true)
 const loadingCleanup = ref(false)
 /** 固定白名单已就绪、开发/工具/AI 仍在统计 */
 const cleanupDetailsLoading = ref(false)
+/** 上一批删除中未能处理的条目，供用户查看原因 */
+const lastBlockers = ref<BlockerInfo[]>([])
+const showBlockers = ref(false)
 const page = ref<'overview' | 'cleanup' | 'files' | 'insights' | 'media' | 'registry' | 'tools'>('overview')
 const toolsTab = ref<'startup' | 'ports' | 'services' | 'processes' | 'recycle'>('startup')
 /** 回收站索引健康：孤儿 $I 会让资源管理器打开回收站卡死 */
@@ -1452,6 +1464,7 @@ async function loadCleanup() {
     return
   }
   loadingCleanup.value = true
+  lastBlockers.value = []
   try {
     // 第一步：只要固定白名单。实测 3ms 就返回，而开发/工具/AI 要 30 秒以上。
     // 先把用户真正会操作的部分放出来，慢分类随后补齐，不让首屏等 30 秒。
@@ -2311,6 +2324,7 @@ async function executeCleanup(snapshot: PendingCleanupSnapshot | null = null) {
         workers: deleteWorkers.value || undefined,
       },
     })
+    lastBlockers.value = cleaned.blockers ?? []
     // 结果片段拼装：全被跳过时不能出现以逗号开头的提示
     const segments = [
       cleaned.aborted ? '已中止' : '',
@@ -3477,6 +3491,12 @@ watch(page, (p) => {
             </div>
           </section>
 
+          <section v-if="lastBlockers.length" class="blocker-bar">
+            <AlertTriangle :size="15" />
+            <span>{{ lastBlockers.length }} 项未删除</span>
+            <button type="button" class="button secondary compact" @click="showBlockers = true">查看原因</button>
+          </section>
+
           <section class="cleanup-list panel">
             <div class="cleanup-toolbar">
 <div><h2>清理建议</h2><p v-if="cleanupDetailsLoading">开发 / 工具 / 应用缓存统计中</p><p v-else title="切换分类后，「选择本类」只作用于当前分类">强确认项需单独勾选</p></div>
@@ -4178,6 +4198,22 @@ watch(page, (p) => {
       </section>
     </div>
 
+    <div v-if="showBlockers" class="modal-backdrop">
+      <section class="confirm-dialog" role="dialog" aria-modal="true" aria-label="未删除的项">
+        <button class="dialog-close" aria-label="关闭" @click="showBlockers = false"><X :size="18" /></button>
+        <span class="dialog-icon"><AlertTriangle :size="24" /></span>
+        <h2>未删除的项</h2>
+        <p>以下条目未能处理，原因见下。</p>
+        <div class="blocker-list">
+          <div v-for="item in lastBlockers" :key="item.path">
+            <span class="blocker-path" :title="item.path">{{ item.path }}</span>
+            <em>{{ item.detail }}</em>
+          </div>
+        </div>
+        <div class="dialog-actions"><button class="button secondary" @click="showBlockers = false">关闭</button></div>
+      </section>
+    </div>
+
     <div v-if="confirmCleanup" class="modal-backdrop">
       <section class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
         <button class="dialog-close" aria-label="关闭" @click="confirmCleanup = false"><X :size="18" /></button>
@@ -4431,6 +4467,14 @@ watch(page, (p) => {
 .delete-bar-foot{display:flex;gap:10px;min-width:0;font-size:10px;color:#667085}
 .delete-bar-foot span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .delete-bar-foot span:first-child{flex:none;color:#475467}
+/* 未删除条目提示 */
+.blocker-bar{margin-bottom:14px;padding:10px 14px;border-radius:6px;background:#fff7ed;border:1px solid #fed7aa;display:flex;align-items:center;gap:10px;font-size:11px;color:#9a3412}
+.blocker-bar span{flex:1}
+.blocker-list{max-height:300px;overflow:auto;border:1px solid #e4e7eb;border-radius:5px;margin-bottom:2px}
+.blocker-list>div{padding:8px 10px;border-bottom:1px solid #edf0f2;display:grid;gap:3px}
+.blocker-list>div:last-child{border:0}
+.blocker-path{font-size:10px;color:#344054;word-break:break-all}
+.blocker-list em{font-size:10px;color:#9a3412;font-style:normal}
 .receipt-dialog{width:min(620px,100%);max-height:82vh;display:flex;flex-direction:column}
 .receipt-actions{display:flex;justify-content:flex-end}
 .receipt-list{overflow:auto;margin-top:8px;border:1px solid #e4e7eb;border-radius:6px}

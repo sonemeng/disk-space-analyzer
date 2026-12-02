@@ -1,6 +1,7 @@
 ﻿#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app_cache_rules;
+mod blockers;
 mod dev_rules;
 mod disk_health;
 mod file_ops;
@@ -183,6 +184,9 @@ struct CleanupResult {
     /// 用户中途中止：已处理的项保留，未处理的不再执行。
     #[serde(default)]
     aborted: bool,
+    /// 未能删除的条目及原因（最多 20 条，被占用时会给出进程名）。
+    #[serde(default)]
+    blockers: Vec<blockers::BlockerInfo>,
 }
 
 
@@ -2432,7 +2436,7 @@ fn clean_definition(
         failed_items: 0,
         dry_run,
         skipped_hot: 0,
-        aborted: false,
+        aborted: false,        blockers: Vec::new(),
     };
     if definition.action != "safe" {
         result.failed_items = 1;
@@ -2545,7 +2549,7 @@ fn clean_app_path(
         failed_items: 0,
         dry_run,
         skipped_hot: 0,
-        aborted: false,
+        aborted: false,        blockers: Vec::new(),
     };
     if !app_cache_rules::revalidate_app(rule_id, path, drive, blacklist) {
         result.failed_items = 1;
@@ -2598,7 +2602,7 @@ fn clean_toolai_path(
         failed_items: 0,
         dry_run,
         skipped_hot: 0,
-        aborted: false,
+        aborted: false,        blockers: Vec::new(),
     };
     if !tool_ai_rules::revalidate_cleanable(rule_id, path, drive, protect_prefixes, blacklist) {
         result.failed_items = 1;
@@ -2740,7 +2744,10 @@ async fn clean_items(
             dry_run,
             skipped_hot: 0,
             aborted: false,
+            blockers: Vec::new(),
         };
+        // 收集删除失败的路径，收尾时查一次占用进程（限 20 条）
+        let mut failed_pool: Vec<std::path::PathBuf> = Vec::new();
         // 清理前：收集本次将删除的文件信息，生成可对照的快照（复习还原）
         let mut snapshot_entries: Vec<recycle::SnapshotEntry> = Vec::new();
         for id in &requested {
@@ -2926,6 +2933,7 @@ async fn clean_items(
                 total.permanently_deleted_files = outcome.succeeded;
                 total.failed_items += outcome.failed;
                 total.aborted |= outcome.aborted;
+                failed_pool.extend(outcome.failed_paths);
             }
 
             if !recycle_items.is_empty() {
@@ -2941,6 +2949,7 @@ async fn clean_items(
                 total.moved_to_recycle_files = outcome.succeeded;
                 total.failed_items += outcome.failed;
                 total.aborted |= outcome.aborted;
+                failed_pool.extend(outcome.failed_paths);
 
                 // 记入应用清理日志，供「回收站」页展示与还原提示。
                 // 传删除前已估算的大小：此时原路径已不存在，无法再统计。
@@ -2963,6 +2972,9 @@ async fn clean_items(
                     eprintln!("[cleanup] 回填删除凭证失败: {e}");
                 }
             }
+        }
+        if !failed_pool.is_empty() {
+            total.blockers = blockers::diagnose(&failed_pool, 20);
         }
         emit_progress_event(
             &app,
