@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { formatCount, formatSize } from './lib/format'
+import { classifyRegion, fileKindLabel, normalizeWinPath } from './lib/paths'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
@@ -699,17 +700,6 @@ const snapshotDiff = computed(() => {
     typeGrown: [...typeChanges].filter(item => item.delta !== 0).sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta)).slice(0, 6),
   }
 })
-function fileKindLabel(name: string) {
-  const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : ''
-  if (['exe', 'msi', 'msix', 'apk', 'dmg', 'pkg'].includes(ext)) return '安装包'
-  if (['iso', 'img', 'vhd', 'vhdx', 'wim'].includes(ext)) return '镜像'
-  if (['zip', '7z', 'rar', 'tar', 'gz', 'bz2', 'xz', 'cab'].includes(ext)) return '压缩包'
-  if (['mp4', 'mkv', 'avi', 'mov', 'wmv', 'flv', 'webm', 'm4v'].includes(ext)) return '视频'
-  if (['mp3', 'flac', 'wav', 'aac', 'm4a', 'ogg', 'wma'].includes(ext)) return '音频'
-  if (['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'tiff', 'psd', 'raw'].includes(ext)) return '图片'
-  if (['pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'md'].includes(ext)) return '文档'
-  return '其他'
-}
 const fileTypeGroups = computed(() => {
   const map = new Map<string, { name: string; count: number; size: number; files: LargeFile[] }>()
   for (const file of result.value?.largeFiles ?? []) {
@@ -726,36 +716,6 @@ const typedLargeFiles = computed(() => {
   if (fileTypeFilter.value === 'all') return filteredFiles.value
   return filteredFiles.value.filter(file => fileKindLabel(file.name) === fileTypeFilter.value)
 })
-
-function normalizeWinPath(path: string) {
-  return path.replace(/\//g, '\\').replace(/\\+$/, '')
-}
-
-function classifyRegion(path: string): { id: string; label: string; color: string } {
-  const p = normalizeWinPath(path).toLowerCase()
-  const drive = p.slice(0, 2)
-  if (p.includes('\\users\\') && (p.includes('\\appdata\\local\\temp') || p.includes('\\appdata\\local\\packages') || p.includes('\\appdata\\roaming'))) {
-    return { id: 'user-cache', label: '用户缓存/应用数据', color: '#f59e0b' }
-  }
-  if (p.includes('\\users\\') && (p.includes('\\downloads') || p.includes('\\desktop') || p.includes('\\documents') || p.includes('\\videos') || p.includes('\\pictures') || p.includes('\\music'))) {
-    return { id: 'user-files', label: '用户文档与下载', color: '#3b82f6' }
-  }
-  if (p.includes('\\users\\')) return { id: 'user-other', label: '其他用户目录', color: '#6366f1' }
-  if (p.includes('\\program files') || p.includes('\\program files (x86)') || p.includes('\\windows\\') || p.includes('\\programdata\\')) {
-    return { id: 'system-apps', label: '系统与已装程序', color: '#ef4444' }
-  }
-  if (p.includes('\\$recycle.bin') || p.includes('\\system volume information')) {
-    return { id: 'system-meta', label: '系统元数据', color: '#94a3b8' }
-  }
-  // 数据盘常见开发/资料根
-  if (/\\(projects?|code|repos?|dev|src|work|workspace|github|gitlab)\\/i.test(p) || p.includes('\\node_modules') || p.includes('\\target\\')) {
-    return { id: 'projects', label: '项目与开发', color: '#10b981' }
-  }
-  if (p.includes('\\games') || p.includes('\\steam') || p.includes('\\epic') || p.includes('\\xbox')) {
-    return { id: 'games', label: '游戏', color: '#a855f7' }
-  }
-  return { id: 'other', label: `${drive.toUpperCase()} 其他`, color: '#64748b' }
-}
 
 function detectProjectRoot(path: string): { key: string; name: string; root: string } | null {
   const full = normalizeWinPath(path)
