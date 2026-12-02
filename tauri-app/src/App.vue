@@ -55,6 +55,7 @@ import {
 } from '@lucide/vue'
 import MediaCenter from './MediaCenter.vue'
 import TreemapChart from './components/TreemapChart.vue'
+import TaskSchedulerPanel from './components/TaskSchedulerPanel.vue'
 import RegistryCleaner from './RegistryCleaner.vue'
 import {
   appendActivity,
@@ -327,7 +328,7 @@ const showBlockers = ref(false)
 /** 系统盘隐性占用扫描结果 */
 const reservedItems = ref<ReservedItem[]>([])
 const page = ref<'overview' | 'cleanup' | 'files' | 'insights' | 'media' | 'registry' | 'tools'>('overview')
-const toolsTab = ref<'startup' | 'ports' | 'services' | 'processes' | 'recycle' | 'reserved'>('startup')
+const toolsTab = ref<'startup' | 'ports' | 'services' | 'processes' | 'recycle' | 'reserved' | 'tasks'>('startup')
 /** 回收站索引健康：孤儿 $I 会让资源管理器打开回收站卡死 */
 const recycleHealth = ref<RecycleHealth | null>(null)
 const recycleHealthLoading = ref(false)
@@ -3223,6 +3224,8 @@ watch(page, (p) => {
             <button :class="{ active: toolsTab === 'processes' }" @click="toolsTab = 'processes'; loadProcesses()"><span class="tools-nav-icon"><AppWindow :size="18" /></span><span class="tools-nav-copy"><b>进程管理</b><small>CPU / 内存实时视图</small></span><ChevronRight :size="15" /></button>
             <button :class="{ active: toolsTab === 'recycle' }" @click="toolsTab = 'recycle'; loadRecycleHealth()"><span class="tools-nav-icon"><ShieldCheck :size="18" /></span><span class="tools-nav-copy"><b>回收站索引</b><small>数据与索引配对检查</small></span><ChevronRight :size="15" /></button>
             <button :class="{ active: toolsTab === 'reserved' }" @click="toolsTab = 'reserved'; loadSystemReserved()"><span class="tools-nav-icon"><HardDrive :size="18" /></span><span class="tools-nav-copy"><b>系统占用</b><small>休眠 / 页面文件 / 还原点</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'tasks' }" @click="toolsTab = 'tasks'"><span class="tools-nav-icon"><CalendarClock :size="18" /></span><span class="tools-nav-copy"><b>计划任务</b><small>按证据分类，只读</small></span><ChevronRight :size="15" /></button>
+
           </nav>
 
           <template v-if="toolsTab === 'startup'">
@@ -3330,6 +3333,10 @@ watch(page, (p) => {
               </template>
               <p class="panel-footnote">启动/停止服务需管理员权限。</p>
             </section>
+          </template>
+
+          <template v-else-if="toolsTab === 'tasks'">
+            <TaskSchedulerPanel />
           </template>
 
           <template v-else-if="toolsTab === 'reserved'">
