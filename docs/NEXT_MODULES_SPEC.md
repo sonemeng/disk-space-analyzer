@@ -224,7 +224,7 @@ C:\...\old\dump.bin                     权限不足
 
 | 步 | 内容 | 产出 | 风险 |
 |----|------|------|------|
-| 1 | 纯函数与格式化工具（`formatSize` / `formatCount` / 路径处理） | `composables/useFormat.ts` | 低，无状态 |
+| 1 | 纯函数与格式化工具（`formatSize` / `formatCount`） | ✅ `src/lib/format.ts` | 已完成，含回归基线 |
 | 2 | 类型定义集中 | `types/index.ts` | 低 |
 | 3 | 系统工具页（已独立成 `tools-shell`，边界清楚） | `views/ToolsView.vue` | 低 |
 | 4 | 设置抽屉 | `components/SettingsDrawer.vue` | 中，状态多但内聚 |

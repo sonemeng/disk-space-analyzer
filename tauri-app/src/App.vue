@@ -1,6 +1,7 @@
 ﻿<script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
+import { formatCount, formatSize } from './lib/format'
 import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 import { open } from '@tauri-apps/plugin-dialog'
 import {
@@ -926,16 +927,6 @@ const scanOptions = computed(() => ({
   exclusions: exclusionPaths.value,
   largeFileBytes: largeFileMb.value * 1024 * 1024,
 }))
-
-function formatSize(bytes = 0) {
-  const units = ['B', 'KB', 'MB', 'GB', 'TB']
-  let value = bytes
-  let unit = 0
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit += 1 }
-  return `${value.toFixed(unit < 2 ? 0 : 1)} ${units[unit]}`
-}
-
-function formatCount(value = 0) { return new Intl.NumberFormat('zh-CN').format(value) }
 
 /** 清理结果摘要：按处置方式分别列出，永久删除与移入回收站不混算。 */
 function cleanupOutcomeText(result: CleanupResult): string {
