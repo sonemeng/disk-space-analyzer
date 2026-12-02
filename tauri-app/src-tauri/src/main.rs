@@ -1978,7 +1978,16 @@ fn developer_cleanup_definitions(drive: &str, blacklist: &[String]) -> Vec<Clean
     items
 }
 
-fn cleanup_definitions(drive: &str, blacklist: &[String]) -> Vec<CleanupDefinition> {
+/// 组装清理定义。
+///
+/// `include_developer` 为 false 时**根本不跑**开发目录发现——开发项发现要遍历
+/// Desktop 下的 node_modules，实测约 4.9 秒，占固定白名单路径的绝大部分成本。
+/// 先算完再过滤等于白算，"快路径"必须在这里就跳过。
+fn cleanup_definitions(
+    drive: &str,
+    blacklist: &[String],
+    include_developer: bool,
+) -> Vec<CleanupDefinition> {
     let mut all: Vec<CleanupDefinition> = fixed_cleanup_definitions()
         .into_iter()
         .filter(|definition| {
@@ -1998,7 +2007,9 @@ fn cleanup_definitions(drive: &str, blacklist: &[String]) -> Vec<CleanupDefiniti
             definition
         })
         .collect();
-    all.extend(developer_cleanup_definitions(drive, blacklist));
+    if include_developer {
+        all.extend(developer_cleanup_definitions(drive, blacklist));
+    }
     all
 }
 
@@ -2117,16 +2128,7 @@ fn analyze_cleanup_sync(
     // 实测串行时为：开发可重建 14.3s + 工具/AI 9.9s + 应用缓存 0.2s ≈ 24s，
     // 而用户真正要操作的固定白名单只要 3ms——串行等于让用户为不需要的分类等待。
     let (definitions, tool_hits, app_hits) = std::thread::scope(|scope| {
-        let h1 = scope.spawn(|| {
-            let all = cleanup_definitions(&drive, &blacklist);
-            if fast {
-                all.into_iter()
-                    .filter(|d| d.category == "fixed")
-                    .collect::<Vec<_>>()
-            } else {
-                all
-            }
-        });
+        let h1 = scope.spawn(|| cleanup_definitions(&drive, &blacklist, !fast));
         let h2 = scope.spawn(|| {
             if fast {
                 Vec::new()
@@ -2744,7 +2746,7 @@ async fn clean_items(
                 "所选含模型/应用等高成本项，请勾选风险确认并完成确认词后再执行".into(),
             );
         }
-        let definitions = cleanup_definitions(&drive, &blacklist);
+        let definitions = cleanup_definitions(&drive, &blacklist, true);
         let mut known: std::collections::HashSet<_> = definitions
             .iter()
             .filter(|definition| definition.action == "safe")
@@ -3459,7 +3461,7 @@ mod tests {
         assert!(path_on_drive(Path::new("E:\\Projects\\app\\node_modules"), "E:"));
         assert!(!path_on_drive(Path::new("E:\\Projects\\app\\node_modules"), "C:"));
         // E: 上不应出现固定白名单（路径都在 C:）
-        let e_defs = cleanup_definitions("E:", &[]);
+        let e_defs = cleanup_definitions("E:", &[], true);
         assert!(e_defs.iter().all(|d| d.category == "developer" || d.paths.iter().all(|p| path_on_drive(p, "E:"))));
         assert!(!e_defs.iter().any(|d| d.id == "user-temp" || d.id == "browser-cache"));
     }
@@ -3504,7 +3506,7 @@ mod tests {
         eprintln!("[ana] 应用缓存 {} 项 {}ms", app.len(), t.elapsed().as_millis());
 
         let t = std::time::Instant::now();
-        let all = cleanup_definitions("C:", &[]);
+        let all = cleanup_definitions("C:", &[], true);
         eprintln!("[ana] 全部定义 {} 项 {}ms", all.len(), t.elapsed().as_millis());
 
         let t = std::time::Instant::now();

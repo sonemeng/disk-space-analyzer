@@ -189,10 +189,12 @@ pub fn probe_executable(raw: &str) -> Option<(&'static str, String)> {
 
 /// 当前进程是否以管理员身份运行。
 ///
-/// 这个检查不是可选的礼貌提示，而是**回滚能力的先决条件**：
-/// 回滚要用 `RegisterTask` 把导出的 XML 注册回去，而实测未提权时该调用
-/// 直接返回 `0x80070005 拒绝访问`（两种登录类型都一样）。
-/// 也就是说，未提权时"删了但删错"没有退路，因此这种情况一律不允许删除。
+/// 只用于界面提示，**不再作为删除的拦截条件**。
+///
+/// 背景：这里一度硬性要求提权，理由是"回滚要用 `RegisterTask`，未提权时该调用
+/// 返回 `0x80070005`"。后来发现回滚本身是多余的——复查发现任务还在，
+/// 就说明删除没发生、没有东西要还原。既然删除前已两次确认目标是残留、
+/// 且备份文件始终落盘，未提权就不该被拦死，只提示"可能被系统拒绝"。
 #[cfg(target_os = "windows")]
 pub fn is_elevated() -> bool {
     use windows::Win32::Foundation::HANDLE;
@@ -251,11 +253,9 @@ pub struct RemovalItem {
     pub ok: bool,
     /// 成功时是备份文件的绝对路径；失败时是拒绝或出错的原因。
     pub message: String,
-    /// 删除后复查发现仍在，已用备份回滚。
-    pub rolled_back: bool,
 }
 
-/// 扫描结果：任务清单 + 当前进程能否执行删除。
+/// 扫描结果：任务清单 + 当前进程是否提权（仅供界面提示，不作为拦截条件）。
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanResult {
@@ -526,26 +526,14 @@ mod platform {
     /// 1. 重新确认它仍是残留（扫描与执行之间用户可能重装了软件）
     /// 2. 用 `Xml()` 导出完整定义到备份目录
     /// 3. `DeleteTask` 删除
-    /// 4. 复查确实消失；若还在，用备份回滚
+    /// 4. 复查确实消失；若还在，如实报告"删除未生效"
+    ///
+    /// 为什么不需要回滚：第 1 步已经确认目标是"程序目录都不存在"的残留，
+    /// 第 4 步若发现任务还在，说明删除根本没发生、什么都没丢。
+    /// 唯一不可逆的部分是"删除成功"，而它只会在前两步都通过后发生，
+    /// 且备份文件始终保留在备份目录里。
     pub fn remove_orphans(paths: &[String]) -> RemovalReport {
         let _guard = com_init();
-        if !is_elevated() {
-            return RemovalReport {
-                removed: 0,
-                failed: paths.len(),
-                backup_dir: String::new(),
-                items: paths
-                    .iter()
-                    .map(|p| RemovalItem {
-                        path: p.clone(),
-                        ok: false,
-                        message: "需要以管理员身份运行：回滚依赖注册任务，未提权时无法保证可还原"
-                            .into(),
-                        rolled_back: false,
-                    })
-                    .collect(),
-            };
-        }
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -566,7 +554,6 @@ mod platform {
                         path: p.clone(),
                         ok: false,
                         message: err.clone(),
-                        rolled_back: false,
                     })
                     .collect();
                 return report;
@@ -581,7 +568,6 @@ mod platform {
                     path: p.clone(),
                     ok: false,
                     message: format!("无法创建备份目录: {e}"),
-                    rolled_back: false,
                 })
                 .collect();
             return report;
@@ -646,21 +632,18 @@ mod platform {
 
             // 第三步：删除
             if let Err(e) = unsafe { folder.DeleteTask(&BSTR::from(name.as_str()), 0) } {
-                item.message = format!("删除失败（备份在 {backup_path}）: {e}");
+                // 未提权时系统会直接拒绝；把这条可能说清楚，但不预设结论
+                item.message = format!("删除失败（备份已保留：{backup_path}）：{e}");
                 report.failed += 1;
                 report.items.push(item);
                 continue;
             }
 
-            // 第四步：复查。还在就回滚，绝不报告成功。
+            // 第四步：复查。还在就说明删除没有生效——此时**没有东西需要回滚**，
+            // 任务原封不动，直接如实报告即可。以前在这里调 RegisterTask 是多余的：
+            // 它要么什么也没改变，要么失败并让用户以为「回滚失败 = 数据丢了」。
             if unsafe { folder.GetTask(&BSTR::from(name.as_str())) }.is_ok() {
-                let rollback = restore_from_xml(&folder_path, &name, &xml);
-                item.rolled_back = rollback.is_ok();
-                item.message = if rollback.is_ok() {
-                    format!("删除后复查仍存在，已回滚（备份在 {backup_path}）")
-                } else {
-                    format!("删除后复查仍存在，回滚失败（备份在 {backup_path}）")
-                };
+                item.message = format!("删除未生效，任务仍在（备份已保留：{backup_path}）");
                 report.failed += 1;
                 report.items.push(item);
                 continue;
@@ -781,29 +764,66 @@ mod tests {
         );
     }
 
-    /// 未提权时必须整批拒绝，而不是"试着删删看"。
-    #[test]
-    fn refuses_removal_without_elevation() {
-        if is_elevated() {
-            eprintln!("[gate] 当前已提权，本用例不适用");
-            return;
+    /// 逐步追踪：同时写日志文件与 stderr。
+    ///
+    /// 之所以要写文件：用户以管理员运行测试时，控制台在 `Running unittests` 之后
+    /// 一行输出都没有——无法分辨是进程挂了还是控制台吞了输出。写文件可以带外取证。
+    fn trace(line: &str) {
+        use std::io::Write;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("orphan_roundtrip.log");
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            let _ = writeln!(file, "{line}");
+            let _ = file.flush();
         }
+        eprintln!("{line}");
+    }
+
+    fn trace_path() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("orphan_roundtrip.log")
+    }
+
+    /// 目标任务不存在时按失败如实报告，不能 panic、不能谎报成功。
+    ///
+    /// 这条替换了原先"未提权必须整批拒绝"的用例：那个闸门已移除，
+    /// 因为回滚本身被发现是多余的（复查发现任务还在 = 什么都没发生）。
+    #[test]
+    fn removal_reports_missing_task_without_panic() {
         let report = remove_orphans(&["\\dsa_definitely_not_a_task".to_string()]);
-        assert_eq!(report.removed, 0, "未提权时不应删除任何项");
+        assert_eq!(report.removed, 0, "不存在的任务不应被计为已删除");
         assert_eq!(report.failed, 1);
+        let message = &report.items[0].message;
         assert!(
-            report.items[0].message.contains("管理员"),
-            "拒绝理由应说明需要管理员权限: {}",
-            report.items[0].message
+            message.contains("不存在") || message.contains("失败"),
+            "应如实说明原因: {message}"
         );
-        eprintln!("[gate] 未提权拦截生效: {}", report.items[0].message);
+        eprintln!("[rm] 缺失任务报告: {message}");
     }
 
     /// 真实往返：在任务计划里造一个「指向不存在程序」的任务，
     /// 走完整的「识别 → 导出 → 删除 → 复查 → 还原」流程。
+    ///
+    /// 需要提权。日志同时写到 `target/orphan_roundtrip.log`。
     #[test]
     #[ignore]
     fn orphan_task_round_trip() {
+        let _ = std::fs::write(
+            trace_path(),
+            format!(
+                "=== run pid={} elevated={} ===\n",
+                std::process::id(),
+                is_elevated()
+            ),
+        );
+        trace("[rt] 1 开始");
+
         let name = format!("dsa_roundtrip_{}", std::process::id());
         let full = format!("\\{name}");
         let user = {
@@ -815,6 +835,7 @@ mod tests {
                 format!("{domain}\\{account}")
             }
         };
+        trace(&format!("[rt] 2 身份={user}"));
 
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -827,58 +848,71 @@ mod tests {
 </Task>"#
         );
 
-        // 0) 注册假任务
-        restore_from_xml("\\", &name, &xml).expect("应能注册测试任务");
+        trace("[rt] 3 注册测试任务 开始");
+        match restore_from_xml("\\", &name, &xml) {
+            Ok(()) => trace("[rt] 3 注册测试任务 完成"),
+            Err(e) => {
+                trace(&format!("[rt] 3 注册测试任务 失败: {e}"));
+                panic!("注册失败: {e}");
+            }
+        }
 
-        // 1) 扫描应识别为「卸载残留」
+        trace("[rt] 4 扫描 开始");
         let before = scan().expect("枚举应成功");
+        trace(&format!("[rt] 4 扫描 完成 共 {} 项", before.len()));
         let found = before
             .iter()
             .find(|i| i.path == full)
             .unwrap_or_else(|| panic!("扫描应包含 {full}"));
         assert_eq!(found.category, "orphan", "应识别为卸载残留: {found:?}");
-        eprintln!("[rt] 识别正确: {} | {}", found.path, found.reason);
+        trace(&format!("[rt] 5 识别正确 | {}", found.reason));
 
-        // 2) 删除
+        trace("[rt] 6 删除 开始");
         let report = remove_orphans(&[full.clone()]);
-        eprintln!(
-            "[rt] removed={} failed={} backup_dir={}",
-            report.removed, report.failed, report.backup_dir
-        );
+        trace(&format!(
+            "[rt] 6 删除 完成 removed={} failed={}",
+            report.removed, report.failed
+        ));
         for item in &report.items {
-            eprintln!("[rt] {} ok={} {}", item.path, item.ok, item.message);
+            trace(&format!("[rt]    {} ok={} {}", item.path, item.ok, item.message));
         }
         assert_eq!(report.removed, 1, "应删除 1 项");
         assert_eq!(report.failed, 0, "不应有失败");
 
-        // 3) 复查确实消失
+        trace("[rt] 7 复查 开始");
         let after = scan().expect("枚举应成功");
         assert!(
             !after.iter().any(|i| i.path == full),
             "删除后不应再出现在列表里"
         );
+        trace("[rt] 7 复查 通过");
 
-        // 4) 备份文件应真实存在且内容可解析
         let backup = report.items[0].message.clone();
         let saved = std::fs::read_to_string(&backup).expect("备份文件应可读");
         assert!(saved.contains("dsa round-trip probe"), "备份应是该任务的 XML");
-        eprintln!("[rt] 备份大小 {} 字节", saved.len());
+        trace(&format!("[rt] 8 备份 {} 字节", saved.len()));
 
-        // 5) 用备份还原
-        restore_from_xml("\\", &name, &saved).expect("应能从备份还原");
+        trace("[rt] 9 还原 开始");
+        match restore_from_xml("\\", &name, &saved) {
+            Ok(()) => trace("[rt] 9 还原 完成"),
+            Err(e) => {
+                trace(&format!("[rt] 9 还原 失败: {e}"));
+                panic!("还原失败: {e}");
+            }
+        }
         let restored = scan().expect("枚举应成功");
         assert!(
             restored.iter().any(|i| i.path == full),
             "还原后应重新出现在列表里"
         );
-        eprintln!("[rt] 还原成功，往返闭环");
+        trace("[rt] 10 往返闭环");
 
-        // 6) 清理测试任务
+        trace("[rt] 11 清理测试任务 开始");
         let cleanup = remove_orphans(&[full.clone()]);
         assert_eq!(cleanup.removed, 1, "测试任务应被清掉");
         let final_list = scan().expect("枚举应成功");
         assert!(!final_list.iter().any(|i| i.path == full), "测试任务不应残留");
-        eprintln!("[rt] 测试任务已清理");
+        trace("[rt] 12 全部完成，测试任务已清理");
     }
 
     /// 实测本机任务分布。`cargo test --bins task_sched -- --ignored --nocapture`

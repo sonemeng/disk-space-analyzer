@@ -44,7 +44,6 @@ interface RemovalItem {
   path: string
   ok: boolean
   message: string
-  rolledBack: boolean
 }
 
 interface RemovalReport {
@@ -225,8 +224,7 @@ onMounted(load)
         <span>残留任务的程序目录已不存在，删除前会导出备份到本机</span>
         <button
           class="button danger compact"
-          :disabled="!selected.length || !elevated"
-          :title="elevated ? '' : '需要以管理员身份运行'"
+          :disabled="!selected.length"
           @click="confirming = true"
         >
           删除残留{{ selected.length ? ` (${selected.length})` : '' }}
@@ -234,7 +232,7 @@ onMounted(load)
       </div>
       <div v-if="!elevated && counts.suspect > 0" class="task-hint">
         <ShieldAlert :size="13" />
-        <span>未以管理员身份运行：删除已禁用。回滚需要注册任务，未提权时该操作会被系统拒绝。</span>
+        <span>未以管理员身份运行：部分任务会被系统拒绝删除。备份始终先生成，被拒绝时任务原样保留。</span>
       </div>
 
       <div v-if="report" class="task-report" :class="{ bad: report.failed > 0 }">
@@ -305,7 +303,6 @@ onMounted(load)
                 class="check-box"
                 :class="{ checked: selected.includes(item.path) }"
                 :aria-label="`选择 ${item.name}`"
-                :disabled="!elevated"
                 @click="toggleSelect(item.path)"
               >
                 <Check v-if="selected.includes(item.path)" :size="12" />
@@ -343,7 +340,7 @@ onMounted(load)
         <button class="dialog-close" aria-label="关闭" @click="confirming = false"><X :size="18" /></button>
         <span class="dialog-icon"><AlertTriangle :size="24" /></span>
         <h2>删除 {{ selected.length }} 个残留任务</h2>
-        <p>每条会先导出完整 XML 到本机备份目录，再删除并复查；复查未消失会自动回滚。</p>
+        <p>每条先导出完整 XML 到本机备份目录，再删除并复查磁盘实况；删除未生效时会如实报告，任务原样保留。</p>
         <div class="confirm-items">
           <div v-for="path in selected" :key="path"><span>{{ path }}</span></div>
         </div>

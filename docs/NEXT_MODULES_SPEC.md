@@ -276,11 +276,18 @@ orphan 0 / broken 0
 | 删除 | `ITaskFolder::DeleteTask(name, 0)` | 失败 → 报错，备份保留 |
 | 复查 | 再次 `GetTask` | 仍在 → 用备份 `RegisterTask` 回滚并报失败 |
 
-**权限是硬前提，实测结论**：未提权（UAC 标准令牌）时 `RegisterTask` 返回
-`0x80070005 拒绝访问`，两种登录类型（`TASK_LOGON_NONE` / `TASK_LOGON_INTERACTIVE_TOKEN`）
-都一样，连不含 `<Principals>` 的最小 XML 也一样——**是权限，不是参数**。
-由于回滚依赖 `RegisterTask`，未提权时"删了删错没有退路"，
-因此 `remove_orphans` 在未提权时**整批拒绝**，一条都不动。
+**关于权限（结论已修订）**：实测未提权时 `RegisterTask` 返回 `0x80070005 拒绝访问`，
+两种登录类型、以及不含 `<Principals>` 的最小 XML 都一样，是权限而非参数。
+
+但**回滚因此被证明是多余的**：复查发现任务还在，就说明 `DeleteTask` 没有生效、
+什么都没丢，没有东西需要还原。以前在这一步调 `RegisterTask` 只会制造
+"回滚失败"的误导性提示。所以：
+
+- 回滚分支已删除，复查失败如实报告"删除未生效，任务仍在"
+- 硬性提权闸门随之移除，改为界面提示"部分任务会被系统拒绝，备份始终先生成"
+- `restore_from_xml` 保留，供将来做"从备份还原"用，不在删除链路里
+
+删除链路的不可逆性由两点保证：删除前**两次**确认目标是残留、备份文件始终先落盘。
 
 `is_elevated()` 用 `OpenProcessToken` + `GetTokenInformation(TokenElevation)` 判定，
 注意 `OpenProcessToken` 在 `Win32::System::Threading` 而不在 `Win32::Security`。
@@ -304,3 +311,22 @@ orphan 0 / broken 0
 
 原则：**只抽自包含的块**（状态与命令都属于该块），不做"整页搬迁 + 几十个 props 透传"——
 后者在无法启动 GUI 的环境里改坏了也发现不了。
+
+### 清理分析耗时的两处修正（实测）
+
+| 阶段 | 耗时 |
+|------|------|
+| 固定白名单定义 | 1 ms |
+| 开发可重建发现 | 4.8 s |
+| 工具/AI 发现 | 3.0 s |
+| 应用缓存发现 | 76 ms |
+| **analyze fast** | **16.2 s → 10.6 s** |
+| analyze full | 19.5 s |
+
+两个问题：
+
+1. **`fast` 之前是假快**：`cleanup_definitions` 内部无条件跑开发目录发现（4.8 s），
+   fast 是在它返回之后才过滤的，等于算完就扔。现已把开关下推到函数内部，
+   `include_developer=false` 时根本不发现。
+2. **"白名单 3 ms 可用"的说法是错的**：3 ms 只是"构造定义"，不含测量体积。
+   真实 fast 还要 walk 那 6 个目录（Temp / 浏览器缓存等），实测 10.6 s 的大头在这里。
