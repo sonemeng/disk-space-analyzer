@@ -232,7 +232,9 @@ onMounted(load)
       </div>
       <div v-if="!elevated && counts.suspect > 0" class="task-hint">
         <ShieldAlert :size="13" />
-        <span>未以管理员身份运行：部分任务会被系统拒绝删除。备份始终先生成，被拒绝时任务原样保留。</span>
+        <span
+          >未以管理员身份运行：部分系统任务不可见（本机实测 202 / 281），删除也可能被拒绝。备份始终先生成，被拒绝时任务原样保留。</span
+        >
       </div>
 
       <div v-if="report" class="task-report" :class="{ bad: report.failed > 0 }">

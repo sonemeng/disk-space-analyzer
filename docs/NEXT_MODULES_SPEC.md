@@ -330,3 +330,26 @@ orphan 0 / broken 0
    `include_developer=false` 时根本不发现。
 2. **"白名单 3 ms 可用"的说法是错的**：3 ms 只是"构造定义"，不含测量体积。
    真实 fast 还要 walk 那 6 个目录（Temp / 浏览器缓存等），实测 10.6 s 的大头在这里。
+
+### 往返验证结果（2026-12-02 22:09，管理员运行）
+
+`cargo test --bins orphan_task_round_trip -- --ignored --nocapture` 实际日志：
+
+```
+=== run pid=30940 elevated=true ===
+[rt] 3 注册测试任务 完成
+[rt] 4 扫描 完成 共 281 项
+[rt] 5 识别正确 | 指向的程序与所在目录都不存在：C://__dsa_missing_program__//probe.exe
+[rt] 6 删除 完成 removed=1 failed=0
+[rt]    \dsa_roundtrip_30940 ok=true ...\dsa-task-backups\1796220564\dsa_roundtrip_30940.xml
+[rt] 7 复查 通过
+[rt] 8 备份 992 字节
+[rt] 9 还原 完成
+[rt] 10 往返闭环
+[rt] 12 全部完成，测试任务已清理
+```
+
+**结论**：提权下「识别 → 导出 → 删除 → 复查 → 还原 → 清理」全链路成立，备份 XML 992 字节可还原。
+
+**另一个实测事实**：提权枚举到 **281** 项，非提权只有 **202** 项。
+说明未提权时约有 79 个系统任务对接口不可见，界面文案已如实标注。

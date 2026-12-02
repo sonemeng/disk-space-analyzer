@@ -239,10 +239,15 @@ pub fn init(root: PathBuf) -> Result<(), String> {
 }
 
 fn backup_root() -> PathBuf {
-    BACKUP_ROOT
-        .get()
-        .cloned()
-        .unwrap_or_else(|| std::env::temp_dir().join("dsa-task-backups"))
+    match BACKUP_ROOT.get() {
+        Some(path) => path.clone(),
+        None => {
+            // 生产环境由 setup() 注入 app_data_dir；只有测试进程会走到这里。
+            // 显式提示，避免"备份落在 Temp 里被清理"这种事静默发生。
+            eprintln!("[tasks] 备份根目录未初始化，临时改用系统临时目录");
+            std::env::temp_dir().join("dsa-task-backups")
+        }
+    }
 }
 
 /// 单个残留任务的删除结果。
@@ -627,6 +632,17 @@ mod platform {
                 report.failed += 1;
                 report.items.push(item);
                 continue;
+            }
+            // 回读校验：备份是这条链路唯一的还原依据，写不完整就不能删。
+            // 磁盘满、写入被拦、杀软截断都可能造成"写成功但内容不全"。
+            match std::fs::read_to_string(&file) {
+                Ok(saved) if saved.contains("<Task") && saved.len() == xml.len() => {}
+                _ => {
+                    item.message = "备份回读校验未通过，未删除".to_string();
+                    report.failed += 1;
+                    report.items.push(item);
+                    continue;
+                }
             }
             let backup_path = file.to_string_lossy().into_owned();
 
