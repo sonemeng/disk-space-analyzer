@@ -23,7 +23,9 @@ Native Windows desktop app for disk usage analysis, safe cleanup, media review, 
 
 ### Safety principles
 
-- Deletions go to the **Windows Recycle Bin** only (recoverable)
+- Deleting offers a choice: **Windows Recycle Bin** (default, recoverable) or **permanent delete** (frees space immediately)
+- Permanent delete must be selected explicitly and leaves a **deletion receipt** with the full path list
+- System-protected prefixes (`Windows\`, `Program Files`) are skipped under permanent delete instead of silently changing mode
 - Dev caches require **neighbor validation** (e.g. `node_modules` next to `package.json`)
 - Model / app caches require **strong confirmation**
 - Scanning and hashing stay **on-device**; no path/content upload
@@ -68,7 +70,7 @@ Production frontend must use `vite base: './'` to avoid a blank white window in 
 1. Select a drive and run a **full scan**
 2. Review items by category (select-all applies only to the current tab; strong-confirm items excluded)
 3. Optional **preview freeable size** (dry-run)
-4. Confirm to move into **Recycle Bin**; hot/in-use files are skipped
+4. On confirm, choose **Recycle Bin** (default) or **permanent delete**; hot/in-use files are skipped
 
 See also:
 

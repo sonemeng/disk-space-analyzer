@@ -246,7 +246,7 @@ async function runRecycle() {
     if (result.value) result.value.items = result.value.items.filter(item => !paths.includes(item.path))
     selectedPaths.value = []
     confirmRecycle.value = false
-    notice.value = `已将 ${recycled.recycledFiles} 个文件（${formatSize(recycled.recycledBytes)}）移入回收站${recycled.failedItems ? `，${recycled.failedItems} 项未处理` : ''}。建议重新扫描以刷新汇总。`
+    notice.value = `已将 ${recycled.recycledFiles} 个文件（${formatSize(recycled.recycledBytes)}）移入回收站${recycled.failedItems ? `，${recycled.failedItems} 项未处理` : ''}。`
     appendActivity(
       'recycle',
       `媒体回收：${recycled.recycledFiles} 个文件（${formatSize(recycled.recycledBytes)}）`,
@@ -322,11 +322,11 @@ onBeforeUnmount(() => { unlisten?.() })
           </article>
           <div v-if="!filteredItems.length" class="media-empty">当前筛选条件下没有媒体文件</div>
         </div>
-        <footer><ShieldCheck :size="16" /><span>相似、模糊和长期未修改都只是复核线索。应用不会自动选择或永久删除个人媒体。</span></footer>
+        <footer><ShieldCheck :size="16" /><span>相似与模糊结果仅作复核线索，不自动删除。</span></footer>
       </section>
     </template>
 
-    <section v-else-if="!scanning" class="media-welcome panel"><div><Images :size="45" /></div><h2>整理图片、视频和音频</h2><p>分析整个磁盘或指定媒体文件夹，查找完全重复与相似图片，统计音视频属性，并将确认不要的内容移入回收站。</p><div class="welcome-actions"><button class="button primary" :disabled="!driveChoice" @click="scanDrive"><HardDrive :size="17" /> 分析 {{ driveChoice }} 整盘</button><button class="button secondary" @click="chooseFolder"><FolderOpen :size="17" /> 选择媒体文件夹</button></div></section>
+    <section v-else-if="!scanning" class="media-welcome panel"><div><Images :size="45" /></div><h2>整理图片、视频和音频</h2><p>扫描磁盘或指定文件夹，查找重复与相似图片、音视频属性。</p><div class="welcome-actions"><button class="button primary" :disabled="!driveChoice" @click="scanDrive"><HardDrive :size="17" /> 分析 {{ driveChoice }} 整盘</button><button class="button secondary" @click="chooseFolder"><FolderOpen :size="17" /> 选择媒体文件夹</button></div></section>
 
     <div v-if="previewItem" class="media-modal" @click.self="previewItem = null"><section class="media-preview" role="dialog" aria-modal="true" aria-label="媒体预览"><button class="preview-close" title="关闭预览" @click="previewItem = null"><X :size="18" /></button><div class="preview-visual" :class="previewItem.kind"><img v-if="previewItem.thumbnail" :src="previewItem.thumbnail" :alt="previewItem.name"><ImageIcon v-else-if="previewItem.kind === 'image'" :size="54" /><FileVideo v-else-if="previewItem.kind === 'video'" :size="54" /><FileAudio v-else :size="54" /></div><div class="preview-copy"><span class="panel-kicker">媒体详情</span><h2>{{ previewItem.name }}</h2><p>{{ itemMetadata(previewItem) }}</p><dl><div><dt>大小</dt><dd>{{ formatSize(previewItem.size) }}</dd></div><div><dt>格式</dt><dd>{{ previewItem.format }}</dd></div><div v-if="previewItem.blurScore != null"><dt>清晰度分数</dt><dd>{{ previewItem.blurScore.toFixed(1) }}</dd></div><div><dt>路径</dt><dd :title="previewItem.path">{{ previewItem.path }}</dd></div></dl><div class="preview-actions"><button class="button secondary" @click="openInExplorer(previewItem.path)"><ExternalLink :size="16" /> 定位文件</button><button class="button primary" @click="openMedia(previewItem.path)"><Play :size="16" /> {{ previewItem.kind === 'image' ? '系统查看' : '系统播放器预览' }}</button></div></div></section></div>
 

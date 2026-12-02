@@ -33,7 +33,7 @@ const REBUILD_RULES: &[RebuildRule] = &[
         allow_py_sibling: false,
         cleanup_eligible: true,
         label: "Node.js 依赖",
-        tip: "前端/Node 依赖目录；可用 npm/pnpm/yarn/bun install 重建。请先关闭相关开发服务。",
+        tip: "前端/Node 依赖目录；可用 npm/pnpm/yarn/bun install 重建前关闭开发服务。",
     },
     RebuildRule {
         names: &["target"],
@@ -82,7 +82,7 @@ const REBUILD_RULES: &[RebuildRule] = &[
         allow_py_sibling: false,
         cleanup_eligible: false,
         label: "Vendor 依赖",
-        tip: "可能含第三方依赖；请确认不是自维护源码后再手动清理。",
+        tip: "可能含第三方依赖或自维护源码。",
     },
     RebuildRule {
         names: &["build", "dist", "out"],
@@ -293,7 +293,7 @@ pub fn classify_path(path: &Path) -> Guidance {
     if is_protected(path) {
         return Guidance {
             risk: PathRisk::Protected,
-            recommendation: "系统或程序目录，不建议手动删除；应使用卸载程序或 Windows 存储设置",
+            recommendation: "系统或程序目录，用卸载程序处理",
             label: Some("系统保护"),
             cleanup_eligible: false,
         };
@@ -304,7 +304,7 @@ pub fn classify_path(path: &Path) -> Guidance {
         .map(|v| v.to_string_lossy().into_owned())
         .unwrap_or_default();
     if folder_name.is_empty() {
-        return guidance_review("可能包含个人或项目数据，请先打开检查内容和最近修改时间", None);
+        return guidance_review("可能含个人或项目数据", None);
     }
 
     // 源码目录名永不标可重建，杜绝把 src 等当缓存
@@ -312,13 +312,13 @@ pub fn classify_path(path: &Path) -> Guidance {
         folder_name.to_ascii_lowercase().as_str(),
         "src" | "source" | "sources" | "lib" | "libs" | "include" | "includes" | "app" | "apps" | "packages" | "components" | "pages" | "views" | "public" | "assets" | "static" | "resources" | "res" | "content" | "docs" | "doc" | "test" | "tests" | "spec" | "specs"
     ) {
-        return guidance_review("常见源码/资源目录，不建议作为可重建项清理", Some("源码保护"));
+        return guidance_review("常见源码/资源目录", Some("源码保护"));
     }
 
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => {
-            return guidance_review("可能包含个人或项目数据，请先打开检查内容和最近修改时间", None);
+            return guidance_review("可能含个人或项目数据", None);
         }
     };
 
@@ -337,7 +337,7 @@ pub fn classify_path(path: &Path) -> Guidance {
                 };
             }
             return guidance_review(
-                "名称像缓存但未找到工程/工具标记，请打开确认后再处理",
+                "名称像缓存但未找到工程/工具标记",
                 Some("疑似缓存"),
             );
         }
@@ -345,7 +345,7 @@ pub fn classify_path(path: &Path) -> Guidance {
             let recommendation = if name_eq(&folder_name, "node_modules")
                 && ancestor_has_workspace_marker(parent)
             {
-                "Node monorepo 依赖（检测到 pnpm-workspace / yarn workspaces / lerna / turbo）；可在仓库根 reinstall。请先关闭 dev server。"
+                "Node monorepo 依赖（检测到 pnpm-workspace / yarn workspaces / lerna / turbo）；可在仓库根 reinstall。"
             } else {
                 rule.tip
             };
@@ -357,7 +357,7 @@ pub fn classify_path(path: &Path) -> Guidance {
             };
         }
         return guidance_review(
-            "目录名像构建产物，但旁侧未找到工程标记文件，请人工确认，勿直接删除",
+            "像构建产物，但缺工程标记文件",
             Some("未验证工程"),
         );
     }
@@ -371,28 +371,123 @@ pub fn classify_path(path: &Path) -> Guidance {
         if is_protected(path) {
             return Guidance {
                 risk: PathRisk::Protected,
-                recommendation: "系统或程序目录，不建议手动删除；应使用卸载程序或 Windows 存储设置",
+                recommendation: "系统或程序目录，用卸载程序处理",
                 label: Some("系统保护"),
                 cleanup_eligible: false,
             };
         }
         return guidance_review(
-            "临时或日志相关路径；关闭占用程序后可考虑清理，建议移入回收站",
+            "临时或日志相关路径",
             Some("临时/日志"),
         );
     }
 
-    guidance_review("可能包含个人或项目数据，请先打开检查内容和最近修改时间", None)
-}
-
-pub fn is_confirmed_rebuildable(path: &Path) -> bool {
-    classify_path(path).risk == PathRisk::Rebuildable && path.is_dir()
+    guidance_review("可能含个人或项目数据", None)
 }
 
 /// 高置信可重建：可进清理中心勾选（排除 build/dist/out 等仅提示项）
 pub fn is_cleanup_eligible_rebuildable(path: &Path) -> bool {
     let g = classify_path(path);
     g.risk == PathRisk::Rebuildable && g.cleanup_eligible && path.is_dir()
+}
+
+/// 可重建判定的证据链与重建方式。
+///
+/// 用户不敢删可重建目录，根因不是规则不准，而是**看不到依据**。
+/// 本结构把判定过程摊开：目录名命中什么、旁侧有什么标记、源码抽样结果、热保护状态。
+pub struct RebuildExplanation {
+    /// 逐条判定依据，按"目录名 → 旁侧标记 → 源码抽样 → 热保护"顺序
+    pub evidence: Vec<String>,
+    /// 重建命令；None 表示无法确定
+    pub rebuild_command: Option<String>,
+}
+
+fn rebuild_command_for_label(label: &str) -> &'static str {
+    match label {
+        "Node.js 依赖" => "npm install（或 pnpm install / yarn / bun install）",
+        "构建产物 (target)" => "cargo build（Java 项目用 mvn package / gradle build）",
+        "Python 缓存" => "下次运行自动生成",
+        "Gradle 缓存" => "gradle build 或重新同步项目",
+        "前端框架缓存" => "重新执行 build / dev，缓存自动再生",
+        _ => "重新构建项目",
+    }
+}
+
+/// 解析某个目录的可重建证据。非可重建项返回空证据。
+pub fn explain_rebuildable(path: &Path) -> RebuildExplanation {
+    let mut evidence: Vec<String> = Vec::new();
+    let folder_name = path
+        .file_name()
+        .map(|v| v.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if folder_name.is_empty() || classify_path(path).risk != PathRisk::Rebuildable {
+        return RebuildExplanation {
+            evidence,
+            rebuild_command: None,
+        };
+    }
+
+    evidence.push(format!("目录名 {folder_name} 命中可重建规则"));
+
+    let Some(parent) = path.parent() else {
+        return RebuildExplanation {
+            evidence,
+            rebuild_command: None,
+        };
+    };
+
+    let mut command: Option<String> = None;
+    for rule in REBUILD_RULES {
+        if !rule.names.iter().any(|n| name_eq(&folder_name, n)) {
+            continue;
+        }
+        let found: Vec<&str> = rule
+            .markers
+            .iter()
+            .copied()
+            .filter(|marker| parent.join(marker).exists())
+            .collect();
+        if !found.is_empty() {
+            evidence.push(format!("旁侧存在 {}", found.join(" / ")));
+        } else if rule.allow_py_sibling {
+            let has_py = fs::read_dir(parent)
+                .map(|entries| {
+                    entries.flatten().take(60).any(|entry| {
+                        entry
+                            .path()
+                            .extension()
+                            .map(|ext| ext.to_string_lossy().eq_ignore_ascii_case("py"))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false);
+            if has_py {
+                evidence.push("旁侧存在 .py 文件".into());
+            }
+        }
+        command = Some(rebuild_command_for_label(rule.label).to_string());
+        break;
+    }
+
+    if looks_like_source_tree(path) {
+        evidence.push("检出项目级源码标记".into());
+    } else {
+        evidence.push("未检出项目级源码标记".into());
+    }
+
+    if let Ok(metadata) = fs::metadata(path) {
+        let age = age_of(&metadata);
+        if age < HOT_PROTECT_AGE {
+            evidence.push(format!("最近 {} 分钟内有修改，处于热保护期", age.as_secs() / 60));
+        } else {
+            evidence.push(format!("最近修改于 {} 天前", age.as_secs() / 86_400));
+        }
+    }
+
+    RebuildExplanation {
+        evidence,
+        rebuild_command: command,
+    }
 }
 
 /// 快速热判断：只看自身 mtime，供扫描列表使用（避免扫 node_modules 内上万文件）。
@@ -663,6 +758,45 @@ mod tests {
             classify_path(Path::new("C:\\Windows\\System32")).risk,
             PathRisk::Protected
         );
+    }
+
+    /// 证据链必须如实反映判定过程：旁侧标记、源码抽样、重建命令。
+    #[test]
+    fn explain_rebuildable_reports_evidence_and_command() {
+        let root = temp_case("explain");
+        let modules = root.join("node_modules");
+        fs::create_dir_all(&modules).unwrap();
+        fs::write(root.join("package.json"), "{}").unwrap();
+
+        let explained = explain_rebuildable(&modules);
+        let joined = explained.evidence.join("\n");
+        assert!(
+            joined.contains("旁侧存在") && joined.contains("package.json"),
+            "证据应列出命中的旁侧标记，实际: {joined}"
+        );
+        assert!(
+            joined.contains("未检出项目级源码标记"),
+            "证据应包含源码抽样结论，实际: {joined}"
+        );
+        let command = explained.rebuild_command.unwrap_or_default();
+        assert!(
+            command.contains("npm install"),
+            "重建命令应给出 npm install，实际: {command}"
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    /// 非可重建目录不应产出证据，避免 UI 显示无意义内容。
+    #[test]
+    fn explain_rebuildable_is_empty_for_non_rebuildable() {
+        let root = temp_case("explain-none");
+        let plain = root.join("random-folder");
+        fs::create_dir_all(&plain).unwrap();
+        let explained = explain_rebuildable(&plain);
+        assert!(explained.evidence.is_empty());
+        assert!(explained.rebuild_command.is_none());
+        let _ = fs::remove_dir_all(root);
     }
 }
 

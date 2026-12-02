@@ -96,18 +96,34 @@ fn size_of_path(path: &Path) -> u64 {
 }
 
 /// 记录一次清理动作（文件已由调用方移入系统回收站）
-pub fn record_cleanup(paths: Vec<PathBuf>, source: &str, label: &str) -> Result<(), String> {
-    if paths.is_empty() {
+/// 把 `(路径, 字节数)` 转成存储条目。
+///
+/// 单独抽出来是为了可被测试直接验证：`record_cleanup` 依赖全局 store，
+/// 多个用例并行时会互相清空，不适合断言内容。
+fn to_stored_items(items_in: Vec<(PathBuf, u64)>) -> Vec<StoredItem> {
+    items_in
+        .into_iter()
+        .map(|(path, size)| StoredItem {
+            original: path.to_string_lossy().into_owned(),
+            size,
+        })
+        .collect()
+}
+
+/// 记录一次清理。
+///
+/// `items` 必须是 `(路径, 字节数)`，且**字节数要在移入回收站之前**取好：
+/// 移到回收站后原路径已不存在，任何事后统计都只能得到 0。
+pub fn record_cleanup(
+    items_in: Vec<(PathBuf, u64)>,
+    source: &str,
+    label: &str,
+) -> Result<(), String> {
+    if items_in.is_empty() {
         return Ok(());
     }
     let mut entries = read_entries()?;
-    let items: Vec<StoredItem> = paths
-        .into_iter()
-        .map(|path| StoredItem {
-            original: path.to_string_lossy().into_owned(),
-            size: size_of_path(&path),
-        })
-        .collect();
+    let items = to_stored_items(items_in);
     let total_bytes: u64 = items.iter().map(|item| item.size).sum();
     entries.push(RecycleEntry {
         id: now_string(),
@@ -139,8 +155,7 @@ pub fn clear_entries() -> Result<(), String> {
 }
 
 /// 统计系统回收站（$Recycle.Bin）占用大小
-pub fn system_bin_bytes() -> u64 {
-    let mut total = 0_u64;
+pub fn system_bin_bytes() -> u64 {    let mut total = 0_u64;
     for drive_letter in (b'A'..=b'Z').map(|b| (b as char).to_string()) {
         let root = PathBuf::from(format!("{drive_letter}:\\"));
         if !root.exists() {
@@ -282,6 +297,153 @@ pub fn delete_cleanup_snapshot(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// 系统回收站健康检查
+//
+// Windows 回收站每删除一个顶层项，会在 <盘>:\$Recycle.Bin\<SID>\ 下留下一对文件：
+//   $R<ID>  实际数据（文件或目录）
+//   $I<ID>  索引元数据（原路径、删除时间、大小）
+// 条目过多时系统"清空回收站"可能中途失败：$R 已删（空间释放），$I 残留成"孤儿"。
+// 资源管理器打开回收站要逐条解析 $I 并核对 $R，孤儿会让它反复失败重试，表现为打开卡死。
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleDriveHealth {
+    pub drive: String,
+    /// false 表示存在无权限访问的 SID 目录（如 S-1-5-18），统计不完整
+    pub accessible: bool,
+    pub index_files: u64,
+    pub data_files: u64,
+    pub orphan_indexes: u64,
+    pub orphan_bytes: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecycleHealth {
+    pub drives: Vec<RecycleDriveHealth>,
+    pub total_orphans: u64,
+    pub total_orphan_bytes: u64,
+}
+
+#[cfg(windows)]
+fn collect_orphans() -> (RecycleHealth, Vec<std::path::PathBuf>) {
+    let mut drives = Vec::new();
+    let mut orphan_paths = Vec::new();
+
+    for letter in b'A'..=b'Z' {
+        let drive = format!("{}:", letter as char);
+        let root = PathBuf::from(format!("{drive}\\$Recycle.Bin"));
+        if !root.is_dir() {
+            continue;
+        }
+
+        let mut accessible = true;
+        let mut index_files = 0_u64;
+        let mut data_files = 0_u64;
+        let mut orphan_indexes = 0_u64;
+        let mut orphan_bytes = 0_u64;
+
+        let Ok(sids) = fs::read_dir(&root) else {
+            continue;
+        };
+        for sid in sids.flatten() {
+            let sid_dir = sid.path();
+            if !sid_dir.is_dir() {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(&sid_dir) else {
+                // 典型：S-1-5-18 需要 SYSTEM 权限
+                accessible = false;
+                continue;
+            };
+            // 每个 SID 目录内独立配对：`$R`/`$I` 的 ID 只在同一 SID 目录内唯一。
+            // 跨 SID 共用一个集合会把「另一个 SID 的同名 ID」当成有效数据，
+            // 从而漏判孤儿（不危险，但清理不彻底）。
+            let mut data_ids: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            // (ID, 索引文件大小, 索引文件路径)
+            let mut index_entries: Vec<(String, u64, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let upper = name.to_ascii_uppercase();
+                if let Some(rest) = upper.strip_prefix("$R") {
+                    data_ids.insert(rest.to_string());
+                } else if let Some(rest) = upper.strip_prefix("$I") {
+                    index_files += 1;
+                    let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                    index_entries.push((rest.to_string(), size, entry.path()));
+                }
+            }
+            data_files += data_ids.len() as u64;
+            for (id, size, path) in index_entries {
+                if !data_ids.contains(&id) {
+                    orphan_indexes += 1;
+                    orphan_bytes = orphan_bytes.saturating_add(size);
+                    orphan_paths.push(path);
+                }
+            }
+        }
+
+        if index_files == 0 && data_files == 0 && accessible {
+            continue;
+        }
+
+        drives.push(RecycleDriveHealth {
+            drive,
+            accessible,
+            index_files,
+            data_files,
+            orphan_indexes,
+            orphan_bytes,
+        });
+    }
+
+    let total_orphans = drives.iter().map(|d| d.orphan_indexes).sum();
+    let total_orphan_bytes = drives.iter().map(|d| d.orphan_bytes).sum();
+    (
+        RecycleHealth {
+            drives,
+            total_orphans,
+            total_orphan_bytes,
+        },
+        orphan_paths,
+    )
+}
+
+#[cfg(not(windows))]
+fn collect_orphans() -> (RecycleHealth, Vec<std::path::PathBuf>) {
+    (
+        RecycleHealth {
+            drives: Vec::new(),
+            total_orphans: 0,
+            total_orphan_bytes: 0,
+        },
+        Vec::new(),
+    )
+}
+
+/// 只读扫描各盘回收站，统计 `$I` / `$R` 与孤儿索引。
+pub fn system_health() -> RecycleHealth {
+    collect_orphans().0
+}
+
+/// 删除孤儿 `$I` 索引。**只删索引，不触碰任何 `$R` 数据文件**。
+/// 返回 (已删除, 失败)。
+pub fn purge_orphan_indexes() -> (u64, u64) {
+    let (_, paths) = collect_orphans();
+    let mut removed = 0_u64;
+    let mut failed = 0_u64;
+    for path in paths {
+        match fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(_) => failed += 1,
+        }
+    }
+    (removed, failed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,19 +463,58 @@ mod tests {
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("a.txt"), "hello".as_bytes()).unwrap();
 
-        record_cleanup(vec![src.join("a.txt")], "测试", "单测文件").unwrap();
+        record_cleanup(vec![(src.join("a.txt"), 5)], "测试", "单测文件").unwrap();
         let summary = list_entries().unwrap();
         assert_eq!(summary.entries.len(), 1);
         assert_eq!(summary.entries[0].file_count, 1);
         assert_eq!(summary.total_bytes, 5);
 
         for _ in 0..210 {
-            record_cleanup(vec![src.join("a.txt")], "测试", "批量").unwrap();
+            record_cleanup(vec![(src.join("a.txt"), 5)], "测试", "批量").unwrap();
         }
         assert_eq!(list_entries().unwrap().entries.len(), 200);
 
         clear_entries().unwrap();
         assert!(list_entries().unwrap().entries.is_empty());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 记录必须使用调用方传入的字节数，而不是再去 stat 已移走的路径。
+    #[test]
+    fn record_cleanup_keeps_size_of_removed_paths() {
+        let gone = PathBuf::from(r"C:\not\exist\x.bin");
+        let items = to_stored_items(vec![(gone, 12_345)]);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].size, 12_345, "应保留调用方传入的字节数，不得回填 0");
+        let total: u64 = items.iter().map(|i| i.size).sum();
+        assert_eq!(total, 12_345);
+    }
+
+    /// 只读校验：真实扫描本机回收站，断言统计自洽，并打印实测值供对账。
+    /// 不硬编码具体数字（各机器不同），只保证结构正确。
+    #[test]
+    fn system_health_is_self_consistent() {
+        let health = system_health();
+        let sum_orphans: u64 = health.drives.iter().map(|d| d.orphan_indexes).sum();
+        assert_eq!(health.total_orphans, sum_orphans, "汇总数应等于各盘之和");
+        for drive in &health.drives {
+            assert!(
+                drive.orphan_indexes <= drive.index_files,
+                "孤儿数不应超过索引总数（{}）",
+                drive.drive
+            );
+        }
+        eprintln!(
+            "[health] 盘数={} 孤儿={} 孤儿占用={}B",
+            health.drives.len(),
+            health.total_orphans,
+            health.total_orphan_bytes
+        );
+        for drive in &health.drives {
+            eprintln!(
+                "[health] {} $I={} $R={} 孤儿={} 可访问={}",
+                drive.drive, drive.index_files, drive.data_files, drive.orphan_indexes, drive.accessible
+            );
+        }
     }
 }

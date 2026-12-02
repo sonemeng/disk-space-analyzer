@@ -1,0 +1,305 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>磁盘空间分析器 · UI & 文案 Review 报告</title>
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Microsoft YaHei', '微软雅黑', system-ui, sans-serif;
+    font-size: 14px; line-height: 1.7;
+    color: #111827; background: #F9FAFB;
+    padding: 40px 20px;
+  }
+  .page {
+    max-width: 900px; margin: 0 auto;
+    background: #fff; border-radius: 12px;
+    box-shadow: 0 2px 16px rgba(0,0,0,.08);
+    padding: 56px 64px;
+  }
+  /* ── 封面 ── */
+  .cover-title { font-size: 32px; font-weight: 700; color: #111827; margin-bottom: 6px; }
+  .cover-sub   { font-size: 18px; color: #6B7280; margin-bottom: 8px; }
+  .cover-meta  { font-size: 12px; color: #9CA3AF; }
+  hr { border: none; border-top: 1px solid #E5E7EB; margin: 32px 0; }
+  /* ── 标题 ── */
+  h1 { font-size: 20px; font-weight: 700; color: #111827;
+       margin: 36px 0 14px; padding-bottom: 6px;
+       border-bottom: 2px solid #E5E7EB; }
+  h2 { font-size: 15px; font-weight: 700; color: #1D4ED8;
+       margin: 28px 0 10px; }
+  h3 { font-size: 13px; font-weight: 600; color: #374151; margin: 14px 0 6px; }
+  p  { margin-bottom: 10px; color: #374151; }
+  /* ── 统计卡片 ── */
+  .stat-row { display: flex; gap: 12px; margin: 16px 0; flex-wrap: wrap; }
+  .stat-card {
+    flex: 1; min-width: 120px; border-radius: 8px;
+    padding: 14px 18px; text-align: center;
+  }
+  .stat-card .num { font-size: 28px; font-weight: 700; }
+  .stat-card .lbl { font-size: 12px; margin-top: 4px; }
+  .card-high   { background:#FEF2F2; } .card-high   .num { color:#DC2626; }
+  .card-med    { background:#FFFBEB; } .card-med    .num { color:#D97706; }
+  .card-low    { background:#EFF6FF; } .card-low    .num { color:#2563EB; }
+  .card-info   { background:#F3F4F6; } .card-info   .num { color:#6B7280; }
+  .card-total  { background:#F0FDF4; } .card-total  .num { color:#059669; }
+  /* ── 表格 ── */
+  table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px; }
+  th {
+    background: #F3F4F6; font-weight: 600; text-align: left;
+    padding: 9px 12px; border: 1px solid #E5E7EB;
+    position: sticky; top: 0;
+  }
+  td { padding: 9px 12px; border: 1px solid #E5E7EB; vertical-align: top; }
+  tr:nth-child(even) td { background: #F9FAFB; }
+  .loc { font-family: 'Courier New', monospace; font-size: 12px;
+         background: #F3F4F6; padding: 2px 5px; border-radius: 4px; }
+  /* ── 严重度 badge ── */
+  .sev {
+    display: inline-block; padding: 2px 8px; border-radius: 99px;
+    font-size: 11px; font-weight: 700; white-space: nowrap;
+  }
+  .sev-high  { background:#FEE2E2; color:#B91C1C; }
+  .sev-med   { background:#FEF3C7; color:#B45309; }
+  .sev-low   { background:#DBEAFE; color:#1D4ED8; }
+  .sev-info  { background:#F3F4F6; color:#6B7280; }
+  /* ── 详细项 ── */
+  .detail { margin: 6px 0 6px 18px; }
+  .detail-label { font-weight: 600; color: #374151; min-width: 48px; display: inline-block; }
+  .detail-text  { color: #4B5563; }
+  /* ── 亮点 ── */
+  .highlight-list { list-style: none; padding: 0; }
+  .highlight-list li {
+    padding: 10px 14px; margin: 8px 0;
+    background: #F0FDF4; border-left: 3px solid #10B981;
+    border-radius: 0 6px 6px 0;
+  }
+  .hl-title { font-weight: 700; color: #065F46; }
+  /* ── 范围说明 ── */
+  .scope-list { list-style: none; padding: 0; }
+  .scope-list li { padding: 5px 0; color: #6B7280; }
+  .scope-list li::before { content: '· '; }
+  /* ── 打印 ── */
+  @media print {
+    body { background: #fff; padding: 0; }
+    .page { box-shadow: none; border-radius: 0; padding: 20mm; }
+    h1 { page-break-before: auto; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <!-- 封面 -->
+  <div class="cover-title">磁盘空间分析器</div>
+  <div class="cover-sub">UI &amp; 文案 Review 报告</div>
+  <div class="cover-meta">版本 v6.2.1 &nbsp;·&nbsp; 审查日期 2026-07-19 &nbsp;·&nbsp; 审查范围 tauri-app/src/</div>
+  <hr>
+
+  <!-- 1 执行摘要 -->
+  <h1>1 &nbsp;执行摘要</h1>
+  <p>本次审查覆盖前端源码 <code>App.vue</code>（约 4500 行）、<code>MediaCenter.vue</code>、<code>RegistryCleaner.vue</code> 及 <code>activityLog.ts</code>，重点检查文案一致性、UI 逻辑合理性与潜在体验问题，不涉及运行测试或后端逻辑。</p>
+  <div class="stat-row">
+    <div class="stat-card card-total"><div class="num">13</div><div class="lbl">问题总计</div></div>
+    <div class="stat-card card-high"><div class="num">2</div><div class="lbl">高</div></div>
+    <div class="stat-card card-med"><div class="num">6</div><div class="lbl">中</div></div>
+    <div class="stat-card card-low"><div class="num">4</div><div class="lbl">低</div></div>
+    <div class="stat-card card-info"><div class="num">1</div><div class="lbl">信息</div></div>
+  </div>
+  <hr>
+
+  <!-- 2 问题汇总 -->
+  <h1>2 &nbsp;问题汇总</h1>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:54px">编号</th>
+        <th style="width:190px">位置</th>
+        <th>问题描述</th>
+        <th style="width:72px;text-align:center">严重度</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>#01</td>
+        <td><span class="loc">App.vue:1912,1915</span></td>
+        <td>checkUpdates 兜底版本号硬编码为 6.2.0，与实际版本 6.2.1 不符</td>
+        <td style="text-align:center"><span class="sev sev-high">高</span></td>
+      </tr>
+      <tr>
+        <td>#02</td>
+        <td><span class="loc">App.vue:2014</span></td>
+        <td>媒体管理导航 badge 写英文 "NEW"，全局为中文界面，语言不一致</td>
+        <td style="text-align:center"><span class="sev sev-high">高</span></td>
+      </tr>
+      <tr>
+        <td>#03</td>
+        <td><span class="loc">App.vue:2471</span></td>
+        <td>大文件筛选器分组标签 "年龄" 语义不准，应为"修改时间"</td>
+        <td style="text-align:center"><span class="sev sev-med">中</span></td>
+      </tr>
+      <tr>
+        <td>#04</td>
+        <td><span class="loc">App.vue:2372</span></td>
+        <td>分组标题"需人工复核"与 Tab 标签"需复核"措辞不统一</td>
+        <td style="text-align:center"><span class="sev sev-med">中</span></td>
+      </tr>
+      <tr>
+        <td>#05</td>
+        <td><span class="loc">App.vue:2070</span></td>
+        <td>通知中心标题旁说明文字过多（三条·号串联），视觉噪音</td>
+        <td style="text-align:center"><span class="sev sev-med">中</span></td>
+      </tr>
+      <tr>
+        <td>#06</td>
+        <td><span class="loc">App.vue:2021</span></td>
+        <td>侧栏驱动器按钮同时显示"本地磁盘 C:"和"C:\\"，名称重复</td>
+        <td style="text-align:center"><span class="sev sev-med">中</span></td>
+      </tr>
+      <tr>
+        <td>#07</td>
+        <td><span class="loc">App.vue:2330</span></td>
+        <td>工具/AI 普通可清理项借用 <code>risk-badge developer</code>（CSS class 语义复用）</td>
+        <td style="text-align:center"><span class="sev sev-med">中</span></td>
+      </tr>
+      <tr>
+        <td>#08</td>
+        <td><span class="loc">App.vue:554</span></td>
+        <td>detectProjectRoot 内 markers 变量声明但未使用，void markers 掩盖警告；对应检测逻辑实际未执行</td>
+        <td style="text-align:center"><span class="sev sev-med">中</span></td>
+      </tr>
+      <tr>
+        <td>#09</td>
+        <td><span class="loc">RegistryCleaner.vue:93</span></td>
+        <td>category id <code>'user-command'</code> 与标签 '无效的文件类型' 表意不匹配</td>
+        <td style="text-align:center"><span class="sev sev-low">低</span></td>
+      </tr>
+      <tr>
+        <td>#10</td>
+        <td><span class="loc">App.vue:2272</span></td>
+        <td>清理建议工具栏三条说明用"·"串联，缺乏层次感</td>
+        <td style="text-align:center"><span class="sev sev-low">低</span></td>
+      </tr>
+      <tr>
+        <td>#11</td>
+        <td><span class="loc">App.vue:2300ff</span></td>
+        <td>清理 Tab 大量 v-if + v-show 双条件组合，所有分类 DOM 同时渲染，逻辑冗余</td>
+        <td style="text-align:center"><span class="sev sev-low">低</span></td>
+      </tr>
+      <tr>
+        <td>#12</td>
+        <td><span class="loc">App.vue:1912</span></td>
+        <td>"仓库发布后即可检查更新" 是开发期占位文案，应在发布版本替换</td>
+        <td style="text-align:center"><span class="sev sev-low">低</span></td>
+      </tr>
+      <tr>
+        <td>#13</td>
+        <td><span class="loc">App.vue:1911</span></td>
+        <td>GitHub 仓库路径 <code>sonemeng/disk-space-analyzer</code> 硬编码在前端 JS 中</td>
+        <td style="text-align:center"><span class="sev sev-info">信息</span></td>
+      </tr>
+    </tbody>
+  </table>
+  <hr>
+
+  <!-- 3 详细说明 -->
+  <h1>3 &nbsp;详细说明</h1>
+
+  <h2>#01 &nbsp;版本号硬编码错误&nbsp;<span class="sev sev-high">高</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 1912 行、第 1915 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">checkUpdates 函数在非 Tauri 环境及错误兜底时返回 <code>currentVersion: "6.2.0"</code>，而 package.json 与 tauri.conf.json 的实际版本均为 <strong>6.2.1</strong>。</span></div>
+  <div class="detail"><span class="detail-label">影响</span><span class="detail-text">用户在"关于"或更新检查时可能看到错误的当前版本号，引起误解。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">将两处 "6.2.0" 改为 "6.2.1"；更好的做法是通过 Vite define 从 package.json 注入版本常量，避免手动同步。</span></div>
+
+  <h2>#02 &nbsp;"NEW" badge 语言不一致&nbsp;<span class="sev sev-high">高</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 2014 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">媒体管理导航项显示英文 badge "NEW"，整个应用界面均为中文。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">改为"新"或"新功能"，与整体语言风格保持一致。若需保留英文标记，需全局统一评估。</span></div>
+
+  <h2>#03 &nbsp;"年龄" 标签语义不准&nbsp;<span class="sev sev-med">中</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 2471 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">大文件筛选器有一个过滤分组，标签为"年龄"，实际过滤的是文件最后修改时间。"年龄"在日常语境中通常指人或生物，用在文件上偏口语化且语义不精确。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">改为"修改时间"或"最后修改"。对应筛选项"≥90天"和"≥1年"的表述本身没有问题，只需调整分组标题。</span></div>
+
+  <h2>#04 &nbsp;"需复核" 措辞不统一&nbsp;<span class="sev sev-med">中</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 2372、2376 行 vs 第 332 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">cleanupTabOptions 中 Tab 标签为"需复核"，但对应分组标题为"需人工复核"，两处措辞不同。risk-badge 中同样写"需复核"。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">统一为"需复核"（简洁）或"需人工复核"（明确），三处保持一致。</span></div>
+
+  <h2>#05 &nbsp;通知中心标题区文字过密&nbsp;<span class="sev sev-med">中</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 2070 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">通知中心标题旁的 &lt;small&gt; 包含三段说明："窗口顶栏左侧下拉 · 点击条目看详情 · 查看后角标清除"，在面板头部展示过多文字，视觉拥挤，普通用户打开面板时并不需要这段教程。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">缩减为最关键一条，或移至首次打开时的 tooltip/引导。例如只保留"点击条目查看详情"即可。</span></div>
+
+  <h2>#06 &nbsp;侧栏驱动器名称重复&nbsp;<span class="sev sev-med">中</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 2021 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">驱动器按钮同时渲染 &lt;b&gt;本地磁盘 C:&lt;/b&gt; 和 &lt;small&gt;C:\&lt;/small&gt;，展开侧栏时用户可以同时看到两者，信息冗余。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">保留"本地磁盘 C:"，移除冗余的"C:\"；或将后者改为更有价值的信息（如磁盘剩余空间）。</span></div>
+
+  <h2>#07 &nbsp;CSS class 语义复用&nbsp;<span class="sev sev-med">中</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 2330 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">工具/AI 分类的普通可清理项使用了 <code>risk-badge developer</code>（渲染文本"可清理"），该 class 原本用于"开发可重建"类目的标记。class 名称语义不匹配，日后修改 developer 样式会意外影响 toolai 条目。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">为 toolai 可清理项单独定义 <code>risk-badge cleanable</code> 或 <code>risk-badge toolai</code>，避免借用开发类 class。</span></div>
+
+  <h2>#08 &nbsp;未使用变量 markers&nbsp;<span class="sev sev-med">中</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 527、554 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">detectProjectRoot 函数第 527 行定义了 <code>const markers = new Set([...])</code>（包含 package.json、Cargo.toml 等标记文件名），该变量在函数体内从未被读取，第 554 行用 <code>void markers</code> 来规避 TypeScript 的"未使用变量"警告。项目标记文件的检测逻辑实际上未被执行，函数行为与变量名暗示的不符。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">如确认该逻辑暂不实现，直接删除 markers 定义与 void markers；如计划后续实现，添加 TODO 注释说明意图。</span></div>
+
+  <h2>#09 &nbsp;category id 与 label 表意不匹配&nbsp;<span class="sev sev-low">低</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/RegistryCleaner.vue，第 93 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">BASIC_CATEGORY_OPTIONS 中有 <code>{ id: "user-command", label: "无效的文件类型" }</code>，id "user-command" 直译为"用户命令"，而 label 是"无效的文件类型"，两者含义明显不同，对维护者阅读代码不友好。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">将 id 改为 "file-type" 或 "shell-open-command"，与标签语义对应；或在代码注释中说明该 id 对应的具体注册表键路径。</span></div>
+
+  <h2>#10 &nbsp;清理建议工具栏说明层次不足&nbsp;<span class="sev sev-low">低</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 2272 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">"分类查看 · 全选仅作用于当前分类 · 强确认项需手动勾选" 三条说明用·号串联，视觉上平铺，缺乏优先级感。"全选仅作用于当前分类"对初次用户可能反直觉。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">将"强确认项需手动勾选"保留在此处，其他说明移至 tooltip；或用分行/图标方式提升可读性。</span></div>
+
+  <h2>#11 &nbsp;清理分类 v-if + v-show 双条件冗余&nbsp;<span class="sev sev-low">低</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 2300–2393 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">每个清理分组都写有 <code>v-if="cleanupTab === 'all' || cleanupTab === 'xxx'"</code> + <code>v-show="xxxItems.length && ..."</code>。v-if 与 v-show 条件逻辑上有重叠，在 "all" tab 下所有分组 DOM 都会被渲染，仅靠 v-show 控制显示，代码可读性较差。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">简化为统一的 computed 属性按 tab 过滤分组列表，用 v-for 循环渲染，消除双条件组合。</span></div>
+
+  <h2>#12 &nbsp;开发期占位文案遗留&nbsp;<span class="sev sev-low">低</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 1912 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">checkUpdates 非 Tauri 环境返回 <code>message: "仓库发布后即可检查更新"</code>，这是典型的开发期占位字符串，暗示仓库还未发布，不适合出现在已发布应用的代码库中。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">改为更通用的说明，如 "当前为预览模式，无法检查更新"。</span></div>
+
+  <h2>#13 &nbsp;GitHub 仓库路径硬编码&nbsp;<span class="sev sev-info">信息</span></h2>
+  <div class="detail"><span class="detail-label">文件</span><span class="detail-text">tauri-app/src/App.vue，第 1911 行</span></div>
+  <div class="detail"><span class="detail-label">现象</span><span class="detail-text">checkUpdates 调用中硬编码了仓库路径 <code>"sonemeng/disk-space-analyzer"</code>，该路径会通过网络请求暴露给用户（可在开发者工具中看到）。</span></div>
+  <div class="detail"><span class="detail-label">建议</span><span class="detail-text">如仓库路径是公开信息则无需处理；如需保护，可通过 Vite 构建变量注入，或在后端代理更新检查请求。</span></div>
+
+  <hr>
+
+  <!-- 4 亮点记录 -->
+  <h1>4 &nbsp;亮点记录</h1>
+  <p>以下为审查中观察到的工程亮点，供参考。</p>
+  <ul class="highlight-list">
+    <li><span class="hl-title">安全设计充分：</span>所有清理操作均默认移入回收站而非永久删除；强确认词机制用于 AI 模型缓存与注册表高风险项，设计合理。</li>
+    <li><span class="hl-title">多盘缓存策略：</span>resultsByDrive / cleanupByDrive 按盘缓存扫描结果，切换磁盘不丢失上次结果，用户体验友好。</li>
+    <li><span class="hl-title">活动日志设计：</span>activityLog.ts 有清晰的 subscribe/notify 模式，详细记录开关、MAX_ENTRIES 上限、localStorage 异常兜底均有考虑。</li>
+    <li><span class="hl-title">通知与错误分离：</span>notice 与 error 两套 toast 各有独立淡出计时器，互不干扰。</li>
+    <li><span class="hl-title">下拉帘手势：</span>pull-edge 实现了从顶栏拖拽展开通知/快捷设置的手势，左/右半区分别对应两种面板，交互设计有新意。</li>
+  </ul>
+  <hr>
+
+  <!-- 5 审查范围 -->
+  <h1>5 &nbsp;审查范围与说明</h1>
+  <p>本次审查为静态代码阅读，未运行实际应用，无法验证以下方面：</p>
+  <ul class="scope-list">
+    <li>运行时布局像素级问题（需截图或实测）</li>
+    <li>CSS 样式与 risk-badge class 的实际视觉呈现</li>
+    <li>注册表检查后端逻辑的正确性</li>
+    <li>多语言/高 DPI/暗色模式下的渲染表现</li>
+  </ul>
+  <p style="color:#9CA3AF;font-size:12px;margin-top:16px;">
+    审查代码版本：tauri-app/src/ 目录，App.vue / MediaCenter.vue / RegistryCleaner.vue / activityLog.ts，对应 package.json version 6.2.1。
+  </p>
+
+</div>
+</body>
+</html>

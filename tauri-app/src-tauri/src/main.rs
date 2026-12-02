@@ -3,10 +3,12 @@
 mod app_cache_rules;
 mod dev_rules;
 mod disk_health;
+mod file_ops;
 mod icons;
 mod media;
 mod port_tools;
 mod process_tools;
+mod receipts;
 mod recycle;
 mod registry;
 mod services;
@@ -14,8 +16,8 @@ mod startup_tools;
 mod tool_ai_rules;
 mod win_cmd;
 
-use media::{MediaScanOptions, MediaScanResult, RecycleResult};
-use serde::{Deserialize, Serialize};
+use file_ops::{delete_batch, DeleteMode};
+use media::{MediaScanOptions, MediaScanResult, RecycleResult};use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
@@ -34,6 +36,8 @@ const DEV_MIN_BYTES: u64 = 5 * 1024 * 1024;
 #[derive(Default)]
 struct AppState {
     active_scan: Mutex<Option<Arc<AtomicBool>>>,
+    /// 当前正在执行的清理批次的取消句柄。同一时刻只允许一个批次。
+    active_cleanup: Mutex<Option<Arc<AtomicBool>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -137,6 +141,12 @@ struct CleanupItem {
     /// 模型等：前端须强确认，后端须 strong_confirm
     #[serde(default)]
     requires_strong_confirm: bool,
+    /// 可重建判定依据（仅 developer 项）。用户据此自行判断，而非盲信标签。
+    #[serde(default)]
+    evidence: Vec<String>,
+    /// 重建命令（仅 developer 项）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rebuild_command: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -159,11 +169,20 @@ struct CleanupReport {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct CleanupResult {
-    freed_bytes: u64,
-    deleted_files: u64,
+    /// 移入系统回收站的字节数。
+    moved_to_recycle_bytes: u64,
+    /// 移入系统回收站的文件/项数。
+    moved_to_recycle_files: u64,
+    /// 永久删除并真实释放的字节数。
+    permanently_freed_bytes: u64,
+    /// 永久删除的文件数。
+    permanently_deleted_files: u64,
     failed_items: u64,
     dry_run: bool,
     skipped_hot: u64,
+    /// 用户中途中止：已处理的项保留，未处理的不再执行。
+    #[serde(default)]
+    aborted: bool,
 }
 
 
@@ -197,11 +216,31 @@ struct FolderAnalysis {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct DuplicateFile {
+    path: String,
+    /// 距今天数（0 = 今天）。None 表示读取不到修改时间。
+    modified_days: Option<u64>,
+    /// 所在盘符，如 "C:"。用于跨盘保护与并排对比。
+    drive: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct DuplicateGroup {
     hash: String,
     size: u64,
-    files: Vec<String>,
+    files: Vec<DuplicateFile>,
     wasted_bytes: u64,
+}
+
+/// 提取路径的盘符（"C:"）。非盘符前缀返回空串。
+fn drive_of(path: &Path) -> String {
+    match path.components().next() {
+        Some(std::path::Component::Prefix(prefix)) => {
+            prefix.as_os_str().to_string_lossy().into_owned()
+        }
+        _ => String::new(),
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -1069,7 +1108,7 @@ fn run_duplicate_scan(
     by_size.retain(|_, paths| paths.len() > 1);
     let candidate_count = by_size.values().map(Vec::len).sum::<usize>().max(1);
     let mut hashed_files = 0_u64;
-    let mut by_hash: HashMap<(u64, String), Vec<String>> = HashMap::new();
+    let mut by_hash: HashMap<(u64, String), Vec<DuplicateFile>> = HashMap::new();
     for (size, paths) in by_size {
         for path in paths {
             if cancel.load(Ordering::Relaxed) {
@@ -1088,7 +1127,13 @@ fn run_duplicate_scan(
                     by_hash
                         .entry((size, hash))
                         .or_default()
-                        .push(path.to_string_lossy().into_owned());
+                        .push(DuplicateFile {
+                            modified_days: fs::metadata(&path)
+                                .ok()
+                                .and_then(|m| metadata_age_days(&m)),
+                            drive: drive_of(&path),
+                            path: path.to_string_lossy().into_owned(),
+                        });
                     hashed_files += 1;
                 }
                 Err(error) if error == "重复文件检测已取消" => return Err(error),
@@ -1210,14 +1255,16 @@ async fn recycle_paths(
 
 /// 将路径移入 Windows 系统回收站，成功者记入应用清理日志
 fn trash_and_record(pathbufs: &[PathBuf], source: &str, label: &str) -> Result<RecycleResult, String> {
-    let mut trashed: Vec<PathBuf> = Vec::new();
+    let mut trashed: Vec<(PathBuf, u64)> = Vec::new();
     let mut recycled_bytes = 0_u64;
     let mut failed = 0_u64;
     for path in pathbufs {
+        // 必须在删除前取大小：移入回收站后原路径已不存在，事后统计只会得到 0。
+        let size = size_of(path);
         match trash::delete(path) {
             Ok(_) => {
-                recycled_bytes = recycled_bytes.saturating_add(size_of(path));
-                trashed.push(path.clone());
+                recycled_bytes = recycled_bytes.saturating_add(size);
+                trashed.push((path.clone(), size));
             }
             Err(e) => {
                 failed += 1;
@@ -1225,6 +1272,8 @@ fn trash_and_record(pathbufs: &[PathBuf], source: &str, label: &str) -> Result<R
             }
         }
     }
+    // 只计成功移入的条目数：失败项已单列在 failed_items，重复计入会虚报。
+    let recycled_files = trashed.len() as u64;
     if !trashed.is_empty() {
         if let Err(e) = recycle::record_cleanup(trashed, source, label) {
             eprintln!("[recycle] 记录清理日志失败: {e}");
@@ -1234,7 +1283,7 @@ fn trash_and_record(pathbufs: &[PathBuf], source: &str, label: &str) -> Result<R
         return Err(format!("{failed} 个项目未能移入系统回收站"));
     }
     Ok(RecycleResult {
-        recycled_files: pathbufs.len() as u64,
+        recycled_files,
         recycled_bytes,
         failed_items: failed,
     })
@@ -1636,7 +1685,7 @@ fn fixed_cleanup_definitions() -> Vec<CleanupDefinition> {
         CleanupDefinition {
             id: "user-temp".into(),
             name: "用户临时文件".into(),
-            description: "应用安装、解压和运行产生的过期临时文件（移入回收站，跳过 2 小时内热文件）"
+            description: "应用安装、解压和运行产生的过期临时文件（跳过 2 小时内热文件）"
                 .into(),
             paths: temp.into_iter().collect(),
             action: "safe",
@@ -1648,7 +1697,7 @@ fn fixed_cleanup_definitions() -> Vec<CleanupDefinition> {
         CleanupDefinition {
             id: "browser-cache".into(),
             name: "浏览器缓存".into(),
-            description: "Chrome/Edge 可重建网页缓存（含 Code Cache/GPUCache）；清理前请关闭浏览器".into(),
+            description: "Chrome/Edge 可重建网页缓存（含 Code Cache/GPUCache）；Chrome 与 Edge 可重新下载的网页缓存".into(),
             paths: browser_cache_paths(&local),
             action: "safe",
             risk: "low",
@@ -1681,7 +1730,7 @@ fn fixed_cleanup_definitions() -> Vec<CleanupDefinition> {
         CleanupDefinition {
             id: "large-downloads".into(),
             name: "下载目录大文件".into(),
-            description: "下载目录中超过 100 MB 的内容，需要确认用途后手动处理".into(),
+            description: "下载目录中超过 100 MB 的内容".into(),
             paths: path(&profile, &["Downloads"]).into_iter().collect(),
             action: "review",
             risk: "medium",
@@ -1692,7 +1741,7 @@ fn fixed_cleanup_definitions() -> Vec<CleanupDefinition> {
         CleanupDefinition {
             id: "windows-storage".into(),
             name: "Windows 系统清理".into(),
-            description: "更新缓存、旧系统文件和回收站应交给 Windows 存储设置处理".into(),
+            description: "交 Windows 存储设置处理".into(),
             paths: Vec::new(),
             action: "system",
             risk: "medium",
@@ -1904,10 +1953,7 @@ fn developer_cleanup_definitions(drive: &str, blacklist: &[String]) -> Vec<Clean
                     "{} · {}（{} 个文件）",
                     entry.label, entry.name, entry.file_count
                 ),
-                description: format!(
-                    "{}（邻居验证通过；移入回收站可还原{}）",
-                    entry.tip, hot_note
-                ),
+                description: format!("{}（邻居验证通过{}）", entry.tip, hot_note),
                 paths: vec![entry.path],
                 action: "safe",
                 risk: "low",
@@ -2032,25 +2078,107 @@ struct CleanupOptions {
     /// 活跃工作区路径前缀 → S0，不出现在工具/AI 列表
     #[serde(default)]
     protect_prefixes: Vec<String>,
+    /// 删除线程数上限。None = 按 CPU 核数自动；1 = 完全串行。
+    #[serde(default)]
+    workers: Option<u32>,
+    /// 只要固定白名单（临时文件 / 浏览器缓存 / 崩溃转储）。
+    ///
+    /// 开发可重建、工具/AI、应用缓存的探测要遍历大量目录，实测 30 秒以上，
+    /// 而固定白名单只需 3 毫秒。首屏先给可操作的白名单，慢分类随后补齐。
+    #[serde(default)]
+    fast: bool,
     /// P3: 清理含模型项时必须为 true
     #[serde(default)]
     strong_confirm: bool,
+    /// 批量永久删除超阈值时（体积或项数）必须为 true，由前端确认词校验后置位。
+    #[serde(default)]
+    bulk_confirm: bool,
+    /// 删除方式：false = 移入回收站（默认），true = 永久删除。
+    /// 由用户在确认时显式二选一，后端不按类目替用户决定。
+    #[serde(default)]
+    permanent: bool,
 }
 
 fn analyze_cleanup_sync(
     drive: String,
     blacklist: Vec<String>,
     protect_prefixes: Vec<String>,
+    fast: bool,
 ) -> Result<CleanupReport, String> {
     let drive = normalize_drive(&drive)?;
+
+    // 三条扫描互不依赖，并行跑。
+    // 实测串行时为：开发可重建 14.3s + 工具/AI 9.9s + 应用缓存 0.2s ≈ 24s，
+    // 而用户真正要操作的固定白名单只要 3ms——串行等于让用户为不需要的分类等待。
+    let (definitions, tool_hits, app_hits) = std::thread::scope(|scope| {
+        let h1 = scope.spawn(|| {
+            let all = cleanup_definitions(&drive, &blacklist);
+            if fast {
+                all.into_iter()
+                    .filter(|d| d.category == "fixed")
+                    .collect::<Vec<_>>()
+            } else {
+                all
+            }
+        });
+        let h2 = scope.spawn(|| {
+            if fast {
+                Vec::new()
+            } else {
+                tool_ai_rules::discover_tool_ai(&drive, &protect_prefixes, &blacklist)
+            }
+        });
+        let h3 = scope.spawn(|| {
+            if fast {
+                Vec::new()
+            } else {
+                app_cache_rules::discover_app_caches(&drive, &blacklist)
+            }
+        });
+        (
+            h1.join().unwrap_or_default(),
+            h2.join().unwrap_or_default(),
+            h3.join().unwrap_or_default(),
+        )
+    });
+
     let mut safe_bytes = 0_u64;
     let mut review_bytes = 0_u64;
     let mut developer_bytes = 0_u64;
     let mut tool_ai_bytes = 0_u64;
     let mut app_cache_bytes = 0_u64;
     let mut items = Vec::new();
-    for definition in cleanup_definitions(&drive, &blacklist) {
-        let (size, file_count) = measure_cleanup(&definition);
+
+    // 体积测量与证据链都要遍历目录，逐项串行时是主要耗时。
+    // 这里一次并行算完：每个 definition 一个任务，I/O 等待可重叠。
+    let precomputed: Vec<((u64, u64), (Vec<String>, Option<String>))> = std::thread::scope(|scope| {
+        let handles: Vec<_> = definitions
+            .iter()
+            .map(|definition| {
+                scope.spawn(move || {
+                    let measured = measure_cleanup(definition);
+                    let evidence = definition
+                        .paths
+                        .first()
+                        .filter(|_| definition.category == "developer")
+                        .map(|target| {
+                            let explained = dev_rules::explain_rebuildable(target);
+                            (explained.evidence, explained.rebuild_command)
+                        })
+                        .unwrap_or_default();
+                    (measured, evidence)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(((0, 0), (Vec::new(), None))))
+            .collect()
+    });
+
+    for (definition, ((size, file_count), (evidence, rebuild_command))) in
+        definitions.into_iter().zip(precomputed)
+    {
         if definition.action == "safe" {
             safe_bytes = safe_bytes.saturating_add(size);
             if definition.category == "developer" {
@@ -2078,10 +2206,12 @@ fn analyze_cleanup_sync(
             rulepack_version: None,
             readonly: false,
             requires_strong_confirm: false,
+            evidence,
+            rebuild_command,
         });
     }
     // P3: 工具/AI — B/C 默认可清；D 模型可清但 requires_strong_confirm
-    for hit in tool_ai_rules::discover_tool_ai(&drive, &protect_prefixes, &blacklist) {
+    for hit in tool_hits {
         tool_ai_bytes = tool_ai_bytes.saturating_add(hit.size);
         let strong = hit.requires_strong_confirm;
         let (action, risk) = if strong {
@@ -2106,10 +2236,12 @@ fn analyze_cleanup_sync(
             rulepack_version: Some(tool_ai_rules::RULEPACK_VERSION.into()),
             readonly: false,
             requires_strong_confirm: strong,
+            evidence: Vec::new(),
+            rebuild_command: None,
         });
     }
     // 应用/社交通讯缓存
-    for hit in app_cache_rules::discover_app_caches(&drive, &blacklist) {
+    for hit in app_hits {
         app_cache_bytes = app_cache_bytes.saturating_add(hit.size);
         let strong = hit.requires_strong_confirm;
         if strong {
@@ -2131,6 +2263,8 @@ fn analyze_cleanup_sync(
             rulepack_version: Some(app_cache_rules::RULEPACK_VERSION.into()),
             readonly: false,
             requires_strong_confirm: strong,
+            evidence: Vec::new(),
+            rebuild_command: None,
         });
     }
     items.sort_by(|a, b| {
@@ -2175,7 +2309,7 @@ async fn analyze_cleanup(
     let blacklist = opts.blacklist;
     let protect_prefixes = opts.protect_prefixes;
     tauri::async_runtime::spawn_blocking(move || {
-        let report = analyze_cleanup_sync(drive, blacklist, protect_prefixes)?;
+        let report = analyze_cleanup_sync(drive, blacklist, protect_prefixes, opts.fast)?;
 
         // 调试日志：便于确认开发项是否进入 IPC 返回
         let dev_n = report
@@ -2195,8 +2329,78 @@ async fn analyze_cleanup(
     .map_err(|e| format!("清理分析任务异常: {e}"))?
 }
 
-fn trash_path(path: &Path, queued: &mut Vec<PathBuf>) {
-    queued.push(path.to_path_buf());
+/// 待执行的删除项。`mode` 决定落地方式，在入队时即确定，执行阶段不再变更。
+struct PendingDelete {
+    path: PathBuf,
+    size: u64,
+    mode: DeleteMode,
+}
+
+/// 敏感前缀：即使被判为可重建，也绝不永久删除，强制降级为回收站。
+fn is_sensitive_path(path: &Path) -> bool {
+    let p = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+    p.contains("\\windows\\")
+        || p.contains("\\program files")
+        || p.contains("\\programdata\\microsoft")
+}
+
+/// 本次实际处置方式。
+///
+/// **所有选中项按用户选择的方式统一处理**——不按类目拆分、不替用户决定。
+/// 唯一例外是系统保护前缀：永久删除时仍会跳过（见 `queue_delete`）。
+fn resolve_delete_mode(_id: &str, permanent: bool) -> DeleteMode {
+    if permanent {
+        DeleteMode::Permanent
+    } else {
+        DeleteMode::Recycle
+    }
+}
+
+/// 处置方式的字符串标签，供删除凭证记录实际执行结果。
+fn disposition_label(mode: DeleteMode) -> &'static str {
+    match mode {
+        DeleteMode::Permanent => "permanent",
+        DeleteMode::Recycle => "recycle",
+    }
+}
+
+
+/// 入队一条待删路径。返回 false 表示被系统保护规则拒绝。
+///
+/// 永久删除模式下，敏感前缀**直接拒绝**而不是静默降级为回收站——
+/// 用户选了永久删除，就不该有任何项被偷偷改成别的处理方式。
+/// 该路径在指定处置方式下必须跳过：永久删除不得触碰系统保护前缀。
+///
+/// dry-run 与实执行共用此判定——否则预览把会被跳过的项也计入"永久删除量"，
+/// 用户看到的数字会比真实结果大。
+fn is_blocked_for_mode(mode: DeleteMode, path: &Path) -> bool {
+    mode == DeleteMode::Permanent && is_sensitive_path(path)
+}
+
+/// 入队待删。
+///
+/// 调用方须先用 `is_blocked_for_mode` 判定并计入失败；此处再兜一次底，
+/// 防止将来新增调用点漏判导致系统保护路径被永久删除。
+fn queue_delete(path: &Path, size: u64, mode: DeleteMode, queued: &mut Vec<PendingDelete>) {
+    if is_blocked_for_mode(mode, path) {
+        return;
+    }
+    queued.push(PendingDelete {
+        path: path.to_path_buf(),
+        size,
+        mode,
+    });
+}
+
+/// 按处置方式累加统计。永久删除计真实释放，回收站计移入量——两者不可混算。
+fn add_result_bytes(result: &mut CleanupResult, mode: DeleteMode, bytes: u64, files: u64) {
+    if mode == DeleteMode::Permanent {
+        result.permanently_freed_bytes = result.permanently_freed_bytes.saturating_add(bytes);
+        result.permanently_deleted_files = result.permanently_deleted_files.saturating_add(files);
+    } else {
+        result.moved_to_recycle_bytes = result.moved_to_recycle_bytes.saturating_add(bytes);
+        result.moved_to_recycle_files = result.moved_to_recycle_files.saturating_add(files);
+    }
 }
 
 fn size_of(path: &Path) -> u64 {
@@ -2214,25 +2418,21 @@ fn size_of(path: &Path) -> u64 {
     }
 }
 
-fn flush_cleanup_log(queued: &mut Vec<PathBuf>, source: &str, label: &str) -> Result<(), String> {
-    if queued.is_empty() {
-        return Ok(());
-    }
-    let paths = std::mem::take(queued);
-    trash_and_record(&paths, source, label).map(|_| ())
-}
-
 fn clean_definition(
     definition: &CleanupDefinition,
     dry_run: bool,
-    queued: &mut Vec<PathBuf>,
+    mode: DeleteMode,
+    queued: &mut Vec<PendingDelete>,
 ) -> CleanupResult {
     let mut result = CleanupResult {
-        freed_bytes: 0,
-        deleted_files: 0,
+        moved_to_recycle_bytes: 0,
+        moved_to_recycle_files: 0,
+        permanently_freed_bytes: 0,
+        permanently_deleted_files: 0,
         failed_items: 0,
         dry_run,
         skipped_hot: 0,
+        aborted: false,
     };
     if definition.action != "safe" {
         result.failed_items = 1;
@@ -2272,16 +2472,16 @@ fn clean_definition(
                     }
                 }
             }
-            if dry_run {
-                result.freed_bytes = result.freed_bytes.saturating_add(size);
-                result.deleted_files = result.deleted_files.saturating_add(files.max(1));
+            if is_blocked_for_mode(mode, root) {
+                // 永久删除模式下命中系统保护前缀：跳过并计入失败，不静默改方式
+                result.failed_items += 1;
                 continue;
             }
-trash_path(root, queued);
-            result.freed_bytes = result.freed_bytes.saturating_add(size);
-            result.deleted_files = result.deleted_files.saturating_add(files.max(1));
+            if !dry_run {
+                queue_delete(root, size, mode, queued);
+            }
+            add_result_bytes(&mut result, mode, size, files.max(1));
         }
-        let _ = flush_cleanup_log(queued, "清理中心", &definition.name);
         return result;
     }
 
@@ -2315,17 +2515,16 @@ trash_path(root, queued);
                 }
                 continue;
             }
-            if dry_run {
-                result.freed_bytes = result.freed_bytes.saturating_add(metadata.len());
-                result.deleted_files += 1;
+            if is_blocked_for_mode(mode, entry.path()) {
+                result.failed_items += 1;
                 continue;
             }
-trash_path(entry.path(), queued);
-                result.freed_bytes = result.freed_bytes.saturating_add(metadata.len());
-                result.deleted_files += 1;
+            if !dry_run {
+                queue_delete(entry.path(), metadata.len(), mode, queued);
+            }
+            add_result_bytes(&mut result, mode, metadata.len(), 1);
         }
     }
-    let _ = flush_cleanup_log(queued, "清理中心", &definition.name);
     result
 }
 
@@ -2335,14 +2534,18 @@ fn clean_app_path(
     drive: &str,
     blacklist: &[String],
     dry_run: bool,
-    queued: &mut Vec<PathBuf>,
+    mode: DeleteMode,
+    queued: &mut Vec<PendingDelete>,
 ) -> CleanupResult {
     let mut result = CleanupResult {
-        freed_bytes: 0,
-        deleted_files: 0,
+        moved_to_recycle_bytes: 0,
+        moved_to_recycle_files: 0,
+        permanently_freed_bytes: 0,
+        permanently_deleted_files: 0,
         failed_items: 0,
         dry_run,
         skipped_hot: 0,
+        aborted: false,
     };
     if !app_cache_rules::revalidate_app(rule_id, path, drive, blacklist) {
         result.failed_items = 1;
@@ -2366,15 +2569,14 @@ fn clean_app_path(
             }
         }
     }
-    if dry_run {
-        result.freed_bytes = size;
-        result.deleted_files = files.max(1);
+    if is_blocked_for_mode(mode, path) {
+        result.failed_items += 1;
         return result;
     }
-    trash_path(path, queued);
-    result.freed_bytes = size;
-    result.deleted_files = files.max(1);
-    let _ = flush_cleanup_log(queued, "清理中心", rule_id);
+    if !dry_run {
+        queue_delete(path, size, mode, queued);
+    }
+    add_result_bytes(&mut result, mode, size, files.max(1));
     result
 }
 
@@ -2385,14 +2587,18 @@ fn clean_toolai_path(
     protect_prefixes: &[String],
     blacklist: &[String],
     dry_run: bool,
-    queued: &mut Vec<PathBuf>,
+    mode: DeleteMode,
+    queued: &mut Vec<PendingDelete>,
 ) -> CleanupResult {
     let mut result = CleanupResult {
-        freed_bytes: 0,
-        deleted_files: 0,
+        moved_to_recycle_bytes: 0,
+        moved_to_recycle_files: 0,
+        permanently_freed_bytes: 0,
+        permanently_deleted_files: 0,
         failed_items: 0,
         dry_run,
         skipped_hot: 0,
+        aborted: false,
     };
     if !tool_ai_rules::revalidate_cleanable(rule_id, path, drive, protect_prefixes, blacklist) {
         result.failed_items = 1;
@@ -2421,21 +2627,21 @@ fn clean_toolai_path(
             }
         }
     }
-    if dry_run {
-        result.freed_bytes = size;
-        result.deleted_files = files.max(1);
+    if is_blocked_for_mode(mode, path) {
+        result.failed_items += 1;
         return result;
     }
-    trash_path(path, queued);
-    result.freed_bytes = size;
-    result.deleted_files = files.max(1);
-    let _ = flush_cleanup_log(queued, "清理中心", rule_id);
+    if !dry_run {
+        queue_delete(path, size, mode, queued);
+    }
+    add_result_bytes(&mut result, mode, size, files.max(1));
     result
 }
 
 #[tauri::command]
 async fn clean_items(
     app: AppHandle,
+    state: State<'_, AppState>,
     drive: String,
     ids: Vec<String>,
     dry_run: Option<bool>,
@@ -2446,7 +2652,21 @@ async fn clean_items(
     let blacklist = opts.blacklist;
     let protect_prefixes = opts.protect_prefixes;
     let strong_confirm = opts.strong_confirm;
-    tauri::async_runtime::spawn_blocking(move || {
+    let bulk_confirm = opts.bulk_confirm;
+    let permanent_mode = opts.permanent;
+    let delete_workers = opts.workers.map(|v| v as usize);
+    // 注册本批次的取消句柄，供 cancel_cleanup 命令置位。
+    // 同一时刻只允许一个清理批次，故直接覆盖。
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut slot = state
+            .active_cleanup
+            .lock()
+            .map_err(|_| "清理状态不可用".to_string())?;
+        *slot = Some(cancel.clone());
+    }
+    let cancel_for_task = cancel.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
         let drive = normalize_drive(&drive)?;
         let requested: std::collections::HashSet<_> = ids.into_iter().collect();
         if requested.is_empty() {
@@ -2512,11 +2732,14 @@ async fn clean_items(
             return Err("清理请求包含无效或不可自动处理的项目".into());
         }
         let mut total = CleanupResult {
-            freed_bytes: 0,
-            deleted_files: 0,
+            moved_to_recycle_bytes: 0,
+            moved_to_recycle_files: 0,
+            permanently_freed_bytes: 0,
+            permanently_deleted_files: 0,
             failed_items: 0,
             dry_run,
             skipped_hot: 0,
+            aborted: false,
         };
         // 清理前：收集本次将删除的文件信息，生成可对照的快照（复习还原）
         let mut snapshot_entries: Vec<recycle::SnapshotEntry> = Vec::new();
@@ -2543,7 +2766,10 @@ async fn clean_items(
                     .map(|p| (p.clone(), size_of(p)))
                     .collect();
             }
-            if !dry_run && !paths.is_empty() {
+            // 快照的语义是「可还原内容清单」，只对移入回收站的项成立。
+            // 永久删除不可还原，写进快照会让用户误以为能从清理记录里找回；
+            // 那部分留痕由删除凭证（receipts）承担，职责分离。
+            if !dry_run && !permanent_mode && !paths.is_empty() {
                 snapshot_entries.push(recycle::SnapshotEntry {
                     source: "清理中心".into(),
                     label,
@@ -2560,7 +2786,7 @@ async fn clean_items(
                 });
             }
         }
-        let mut queued: Vec<PathBuf> = Vec::new();
+        let mut queued: Vec<PendingDelete> = Vec::new();
         let requested_vec: Vec<String> = requested.iter().cloned().collect();
         let total_n = requested_vec.len();
         for (idx, id) in requested_vec.iter().enumerate() {
@@ -2569,7 +2795,7 @@ async fn clean_items(
                 &app,
                 "cleanup-progress",
                 format!(
-                    "正在清理第 {} / {} 项{}",
+                    "统计第 {} / {} 项{}",
                     idx + 1,
                     total_n,
                     if dry_run { "（预演）" } else { "" }
@@ -2586,10 +2812,13 @@ async fn clean_items(
                         &protect_prefixes,
                         &blacklist,
                         dry_run,
+                        resolve_delete_mode(id, permanent_mode),
                         &mut queued,
                     );
-                    total.freed_bytes = total.freed_bytes.saturating_add(result.freed_bytes);
-                    total.deleted_files += result.deleted_files;
+                    total.moved_to_recycle_bytes = total.moved_to_recycle_bytes.saturating_add(result.moved_to_recycle_bytes);
+                    total.moved_to_recycle_files += result.moved_to_recycle_files;
+                    total.permanently_freed_bytes = total.permanently_freed_bytes.saturating_add(result.permanently_freed_bytes);
+                    total.permanently_deleted_files += result.permanently_deleted_files;
                     total.failed_items += result.failed_items;
                     total.skipped_hot += result.skipped_hot;
                 } else {
@@ -2605,10 +2834,13 @@ async fn clean_items(
                         &drive,
                         &blacklist,
                         dry_run,
+                        resolve_delete_mode(id, permanent_mode),
                         &mut queued,
                     );
-                    total.freed_bytes = total.freed_bytes.saturating_add(result.freed_bytes);
-                    total.deleted_files += result.deleted_files;
+                    total.moved_to_recycle_bytes = total.moved_to_recycle_bytes.saturating_add(result.moved_to_recycle_bytes);
+                    total.moved_to_recycle_files += result.moved_to_recycle_files;
+                    total.permanently_freed_bytes = total.permanently_freed_bytes.saturating_add(result.permanently_freed_bytes);
+                    total.permanently_deleted_files += result.permanently_deleted_files;
                     total.failed_items += result.failed_items;
                     total.skipped_hot += result.skipped_hot;
                 } else {
@@ -2617,9 +2849,11 @@ async fn clean_items(
                 continue;
             }
             if let Some(definition) = definitions.iter().find(|d| d.id == *id) {
-                let result = clean_definition(definition, dry_run, &mut queued);
-                total.freed_bytes = total.freed_bytes.saturating_add(result.freed_bytes);
-                total.deleted_files += result.deleted_files;
+                let result = clean_definition(definition, dry_run, resolve_delete_mode(id, permanent_mode), &mut queued);
+                total.moved_to_recycle_bytes = total.moved_to_recycle_bytes.saturating_add(result.moved_to_recycle_bytes);
+                total.moved_to_recycle_files += result.moved_to_recycle_files;
+                total.permanently_freed_bytes = total.permanently_freed_bytes.saturating_add(result.permanently_freed_bytes);
+                total.permanently_deleted_files += result.permanently_deleted_files;
                 total.failed_items += result.failed_items;
                 total.skipped_hot += result.skipped_hot;
             }
@@ -2631,6 +2865,105 @@ async fn clean_items(
                 eprintln!("[cleanup] 已保存清理快照 {_snap_id}");
             }
         }
+
+        // 统一批量执行：整批只走一次 Shell 操作，进度按文件级上报。
+        // 统计口径以实际执行结果为准，覆盖此前按体积预估的累加值。
+        if !dry_run && !queued.is_empty() {
+            let mut permanent: Vec<(PathBuf, u64)> = Vec::new();
+            let mut recycle_items: Vec<(PathBuf, u64)> = Vec::new();
+            for item in &queued {
+                match item.mode {
+                    DeleteMode::Permanent => permanent.push((item.path.clone(), item.size)),
+                    DeleteMode::Recycle => recycle_items.push((item.path.clone(), item.size)),
+                }
+            }
+
+            // 复用外层注册的句柄，使 cancel_cleanup 能真正中止本批次。
+            let cancel = cancel_for_task.clone();
+
+            // 批量永久删除的强确认门槛。只用字节数：项数在前端是「清理项」、
+            // 在后端是「路径数」，两个口径无法对齐，会造成前端没弹输入框但后端拒绝。
+            const BULK_PERMANENT_BYTES: u64 = 100 * 1024 * 1024;
+            let permanent_bytes_sum: u64 = permanent.iter().map(|(_, size)| *size).sum();
+            if !bulk_confirm && permanent_bytes_sum > BULK_PERMANENT_BYTES {
+                return Err(format!(
+                    "永久删除 {} 字节超出免确认阈值，需要确认词",
+                    permanent_bytes_sum
+                ));
+            }
+
+            // 预写凭证：先落盘「计划删除清单」，再动手。
+            // 若进程在删除中途被杀，磁盘上仍有一条 pending 记录指明动过哪些路径。
+            let receipt_id = {
+                let mut receipt_items: Vec<receipts::ReceiptItem> =
+                    Vec::with_capacity(queued.len());
+                for item in &queued {
+                    receipt_items.push(receipts::ReceiptItem {
+                        path: item.path.to_string_lossy().into_owned(),
+                        size: item.size,
+                        disposition: disposition_label(item.mode).into(),
+                    });
+                }
+                match receipts::begin(&drive, "清理中心", receipt_items) {
+                    Ok(id) => Some(id),
+                    Err(e) => {
+                        eprintln!("[cleanup] 预写删除凭证失败: {e}");
+                        None
+                    }
+                }
+            };
+
+            if !permanent.is_empty() {
+                let emitter = {
+                    let app = app.clone();
+                    move |progress| {
+                        let _ = app.emit("delete-progress", progress);
+                    }
+                };
+                let outcome = delete_batch(emitter, &permanent, DeleteMode::Permanent, cancel.clone(), delete_workers)
+                    .map_err(|e| format!("永久删除失败: {e}"))?;
+                total.permanently_freed_bytes = outcome.bytes;
+                total.permanently_deleted_files = outcome.succeeded;
+                total.failed_items += outcome.failed;
+                total.aborted |= outcome.aborted;
+            }
+
+            if !recycle_items.is_empty() {
+                let emitter = {
+                    let app = app.clone();
+                    move |progress| {
+                        let _ = app.emit("delete-progress", progress);
+                    }
+                };
+                let outcome = delete_batch(emitter, &recycle_items, DeleteMode::Recycle, cancel.clone(), delete_workers)
+                    .map_err(|e| format!("移入回收站失败: {e}"))?;
+                total.moved_to_recycle_bytes = outcome.bytes;
+                total.moved_to_recycle_files = outcome.succeeded;
+                total.failed_items += outcome.failed;
+                total.aborted |= outcome.aborted;
+
+                // 记入应用清理日志，供「回收站」页展示与还原提示。
+                // 传删除前已估算的大小：此时原路径已不存在，无法再统计。
+                let recorded: Vec<(PathBuf, u64)> = recycle_items.clone();
+                if let Err(e) = recycle::record_cleanup(recorded, "清理中心", "清理") {
+                    eprintln!("[cleanup] 记录清理日志失败: {e}");
+                }
+            }
+
+            // 回填结果：永久删除的完整路径只存在于凭证中，是事后追溯与重建的唯一依据。
+            if let Some(id) = receipt_id {
+                if let Err(e) = receipts::complete(
+                    &id,
+                    total.permanently_freed_bytes,
+                    total.permanently_deleted_files,
+                    total.moved_to_recycle_bytes,
+                    total.moved_to_recycle_files,
+                    total.failed_items,
+                ) {
+                    eprintln!("[cleanup] 回填删除凭证失败: {e}");
+                }
+            }
+        }
         emit_progress_event(
             &app,
             "cleanup-progress",
@@ -2640,10 +2973,66 @@ async fn clean_items(
         );
         Ok(total)
     })
-    .await
-    .map_err(|e| format!("清理任务异常: {e}"))?
+    .await;
+
+    // 无论成功、失败还是被中止，都要释放句柄，否则 cancel_cleanup 会作用于已结束的批次。
+    if let Ok(mut slot) = state.active_cleanup.lock() {
+        *slot = None;
+    }
+
+    joined.map_err(|e| format!("清理任务异常: {e}"))?
 }
 
+/// 中止当前清理批次。
+///
+/// 已处理的项不受影响；正在处理的项由 `PreDeleteItem` 返回取消码跳过，其余不再执行。
+#[tauri::command]
+async fn cancel_cleanup(state: State<'_, AppState>) -> Result<bool, String> {
+    let slot = state
+        .active_cleanup
+        .lock()
+        .map_err(|_| "清理状态不可用".to_string())?;
+    match slot.as_ref() {
+        Some(flag) => {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+
+#[tauri::command]
+async fn recycle_health() -> Result<recycle::RecycleHealth, String> {
+    tauri::async_runtime::spawn_blocking(recycle::system_health)
+        .await
+        .map_err(|e| format!("回收站健康检查异常: {e}"))
+}
+
+/// 删除回收站孤儿 `$I` 索引。只删索引，不触碰 `$R` 数据。
+#[tauri::command]
+async fn purge_recycle_orphans() -> Result<serde_json::Value, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let (removed, failed) = recycle::purge_orphan_indexes();
+        serde_json::json!({ "removed": removed, "failed": failed })
+    })
+    .await
+    .map_err(|e| format!("清理回收站索引异常: {e}"))
+}
+
+#[tauri::command]
+async fn list_deletion_receipts() -> Result<Vec<receipts::DeletionReceipt>, String> {
+    tauri::async_runtime::spawn_blocking(receipts::list)
+        .await
+        .map_err(|e| format!("读取删除凭证异常: {e}"))?
+}
+
+#[tauri::command]
+async fn export_deletion_receipts() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| receipts::list().map(|list| receipts::export_text(&list)))
+        .await
+        .map_err(|e| format!("导出删除凭证异常: {e}"))?
+}
 
 #[cfg(windows)]
 fn shell_open(target: &str) -> Result<(), String> {
@@ -2908,6 +3297,7 @@ tauri::Builder::default()
             let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
             let _ = DATA_ROOT.set(data_dir.clone());
             recycle::init(data_dir.join("recycle-bin"))?;
+            receipts::init(data_dir.join("deletion-receipts"))?;
             startup_tools::init(data_dir.join("system-tools"))?;
             Ok(())
         })
@@ -2951,6 +3341,11 @@ start_scan,
             clear_snapshots,
             analyze_cleanup,
             clean_items,
+            cancel_cleanup,
+            recycle_health,
+            purge_recycle_orphans,
+            list_deletion_receipts,
+            export_deletion_receipts,
             open_in_explorer,
             open_media_file,
             open_storage_settings,
@@ -3034,6 +3429,39 @@ mod tests {
     }
 
     #[test]
+    /// 清理分析（「检索」）各阶段耗时：分类、可删判定分别占多少。
+    #[test]
+    #[ignore]
+    fn cleanup_analysis_cost_breakdown() {
+        let t = std::time::Instant::now();
+        let fixed = fixed_cleanup_definitions();
+        eprintln!("[ana] 固定白名单 {} 项 {}ms", fixed.len(), t.elapsed().as_millis());
+
+        let t = std::time::Instant::now();
+        let dev = developer_cleanup_definitions("C:", &[]);
+        eprintln!("[ana] 开发可重建 {} 项 {}ms", dev.len(), t.elapsed().as_millis());
+
+        let t = std::time::Instant::now();
+        let tool = tool_ai_rules::discover_tool_ai("C:", &[], &[]);
+        eprintln!("[ana] 工具/AI {} 项 {}ms", tool.len(), t.elapsed().as_millis());
+
+        let t = std::time::Instant::now();
+        let app = app_cache_rules::discover_app_caches("C:", &[]);
+        eprintln!("[ana] 应用缓存 {} 项 {}ms", app.len(), t.elapsed().as_millis());
+
+        let t = std::time::Instant::now();
+        let all = cleanup_definitions("C:", &[]);
+        eprintln!("[ana] 全部定义 {} 项 {}ms", all.len(), t.elapsed().as_millis());
+
+        let t = std::time::Instant::now();
+        let _ = analyze_cleanup_sync("C:".into(), vec![], vec![], true);
+        eprintln!("[ana] analyze fast 总计 {}ms", t.elapsed().as_millis());
+
+        let t = std::time::Instant::now();
+        let _ = analyze_cleanup_sync("C:".into(), vec![], vec![], false);
+        eprintln!("[ana] analyze full 总计 {}ms", t.elapsed().as_millis());
+    }
+
     fn developer_cleanup_finds_desktop_node_modules_on_this_machine() {
         let defs = developer_cleanup_definitions("C:", &[]);
         let dev: Vec<_> = defs.iter().filter(|d| d.category == "developer").collect();
@@ -3059,7 +3487,7 @@ mod tests {
 
     #[test]
     fn analyze_cleanup_report_includes_developer_items() {
-        let report = analyze_cleanup_sync("C:".into(), vec![], vec![]).unwrap();
+        let report = analyze_cleanup_sync("C:".into(), vec![], vec![], false).unwrap();
         let dev: Vec<_> = report
             .items
             .iter()

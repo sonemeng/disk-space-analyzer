@@ -52,7 +52,6 @@ import {
   Undo2,
   Wrench,
   X,
-  Zap,
 } from '@lucide/vue'
 import MediaCenter from './MediaCenter.vue'
 import RegistryCleaner from './RegistryCleaner.vue'
@@ -104,6 +103,40 @@ interface CleanupItem {
   rulepackVersion?: string
   readonly?: boolean
   requiresStrongConfirm?: boolean
+  /** 可重建判定依据（仅 developer 项） */
+  evidence?: string[]
+  /** 重建命令（仅 developer 项） */
+  rebuildCommand?: string
+}
+interface DeletionReceiptItem { path: string; size: number; disposition: 'permanent' | 'recycle' }
+interface DeletionReceipt {
+  id: string
+  createdAt: string
+  drive: string
+  source: string
+  /** pending = 已记录计划但执行未回填（进程中断会停在此状态）；completed = 已回填结果 */
+  status?: 'pending' | 'completed'
+  permanentBytes: number
+  permanentFiles: number
+  recycleBytes: number
+  recycleFiles: number
+  failedItems: number
+  itemCount: number
+  truncated: boolean
+  items: DeletionReceiptItem[]
+}
+interface RecycleDriveHealth {
+  drive: string
+  accessible: boolean
+  indexFiles: number
+  dataFiles: number
+  orphanIndexes: number
+  orphanBytes: number
+}
+interface RecycleHealth {
+  drives: RecycleDriveHealth[]
+  totalOrphans: number
+  totalOrphanBytes: number
 }
 interface CleanupReport {
   items: CleanupItem[]
@@ -115,7 +148,17 @@ interface CleanupReport {
   rulepackVersion?: string
 }
 type CleanupTab = 'all' | 'fixed' | 'developer' | 'toolai' | 'app' | 'review' | 'system'
-interface CleanupResult { freedBytes: number; deletedFiles: number; failedItems: number; dryRun: boolean; skippedHot: number }
+interface CleanupResult {
+  movedToRecycleBytes: number
+  movedToRecycleFiles: number
+  permanentlyFreedBytes: number
+  permanentlyDeletedFiles: number
+  failedItems: number
+  dryRun: boolean
+  skippedHot: number
+  /** 用户中途中止：已处理的项保留，未处理的不再执行 */
+  aborted?: boolean
+}
 interface RecycleStoredItem { original: string; bin: string }
 interface RecycleEntry {
   id: string
@@ -150,7 +193,8 @@ interface FolderAnalysis {
   elapsedMs: number
   skippedItems: number
 }
-interface DuplicateGroup { hash: string; size: number; files: string[]; wastedBytes: number }
+interface DuplicateFile { path: string; modifiedDays: number | null; drive: string }
+interface DuplicateGroup { hash: string; size: number; files: DuplicateFile[]; wastedBytes: number }
 interface DuplicateReport {
   scope: string
   groups: DuplicateGroup[]
@@ -185,6 +229,7 @@ interface AdvancedSettings {
   cleanupBlacklist: string[]
   largeFileMb: number
   scanThreads: number
+  deleteWorkers: number
   snapshotLimit: number
   reportDirectory: string
   recyclePolicy: 'confirm' | 'direct'
@@ -220,11 +265,13 @@ const uiDensity = ref<UiDensity>('comfortable')
 /** 界面通透度 0=更透 100=更实，写入 CSS --u1-glass-pct */
 const glassStrength = ref(48)
 /** 边框清晰度 0=几乎无框 100=清晰描边，主要作用于面板/列表结构线 */
-const borderStrength = ref(42)
+const borderStrength = ref(15)
 const exclusionPaths = ref<string[]>([])
 const cleanupBlacklist = ref<string[]>([])
 const largeFileMb = ref(100)
 const scanThreads = ref(6)
+/** 删除线程数：0 = 跟随 CPU 核数自动决定 */
+const deleteWorkers = ref(0)
 const snapshotLimit = ref(30)
 const reportDirectory = ref('')
 const recyclePolicy = ref<'confirm' | 'direct'>('confirm')
@@ -246,11 +293,21 @@ const selectedCleanupByDrive = ref<Record<string, string[]>>({})
 const scanning = ref(false)
 const folderAnalyzing = ref(false)
 const cleaning = ref(false)
+/** 中止请求已发出，等待后端响应 */
+const cancelling = ref(false)
+/** 进度条延迟清空的令牌，防止上一次的清空回调误删下一次的进度 */
+let deleteProgressToken = 0
 const previewingCleanup = ref(false)
 const loadingDrives = ref(true)
 const loadingCleanup = ref(false)
+/** 固定白名单已就绪、开发/工具/AI 仍在统计 */
+const cleanupDetailsLoading = ref(false)
 const page = ref<'overview' | 'cleanup' | 'files' | 'insights' | 'media' | 'registry' | 'tools'>('overview')
-const toolsTab = ref<'startup' | 'ports' | 'services' | 'processes'>('startup')
+const toolsTab = ref<'startup' | 'ports' | 'services' | 'processes' | 'recycle'>('startup')
+/** 回收站索引健康：孤儿 $I 会让资源管理器打开回收站卡死 */
+const recycleHealth = ref<RecycleHealth | null>(null)
+const recycleHealthLoading = ref(false)
+const purgeArmed = ref(false)
 const analysisTab = ref<'duplicates' | 'history' | 'age' | 'attribution' | 'types' | 'actions'>('duplicates')
 const fileTab = ref<'directories' | 'files' | 'types'>('directories')
 const attributionFocus = ref<'regions' | 'projects'>('regions')
@@ -281,6 +338,26 @@ const confirmCleanup = ref(false)
 const cleanupTab = ref<CleanupTab>('fixed')
 const modelStrongConfirm = ref(false)
 const modelConfirmPhrase = ref('')
+/** 延迟执行队列：确认后不立刻删除，留出撤销窗口 */
+const pendingCleanup = ref<{ seconds: number; permanent: boolean } | null>(null)
+let pendingCleanupTimer: number | undefined
+/**
+ * 确认时刻的快照。
+ * 倒计时期间用户仍可改勾选，若不快照，实际删除的将与确认内容不一致。
+ */
+interface PendingCleanupSnapshot {
+  ids: string[]
+  permanent: boolean
+  drive: string
+}
+let pendingSnapshot: PendingCleanupSnapshot | null = null
+/** 延迟秒数（含"立即执行"入口，故 0 表示不等） */
+const CLEANUP_DELAY_SECONDS = 8
+/** 删除凭证：永久删除的留痕，可点开查看完整路径 */
+const showReceipts = ref(false)
+const receiptsLoading = ref(false)
+const receipts = ref<DeletionReceipt[]>([])
+const expandedReceipt = ref<string | null>(null)
 const highlightCleanupPath = ref('')
 const showRecycleBin = ref(false)
 const recycleEntries = ref<RecycleEntry[]>([])
@@ -290,6 +367,51 @@ const systemRecycleBytes = ref(0)
 const confirmEmptySystemBin = ref(false)
 let emptyBinConfirmTimer: number | undefined
 const cleanupProgress = ref<{ message: string; percent: number } | null>(null)
+/** 批量删除的真实工作量进度（文件级 + 字节级），由 delete-progress 事件驱动。 */
+const deleteProgress = ref<{
+  mode: 'permanent' | 'recycle'
+  /** prepare = 正在把路径交给系统，尚未开始删除；delete = 正在删除 */
+  phase?: 'prepare' | 'delete'
+  doneItems: number
+  totalItems: number
+  doneBytes: number
+  totalBytes: number
+  /** Shell 汇报的工作单元进度，唯一可信的进度分母 */
+  workTotal: number
+  workSofar: number
+  currentPath: string
+} | null>(null)
+
+/**
+ * 删除进度百分比。
+ *
+ * 分母只能用 Shell 汇报的 workTotal：删除整个目录时只有 1 个条目，
+ * 而文件数是成百上千，用条目数做分母会让进度条首个回调就跳到 100%。
+ */
+const deletePercentKnown = computed(() => {
+  const p = deleteProgress.value
+  if (!p) return false
+  // 声明阶段：分母是条目总数，可以算
+  if (p.phase === 'prepare') return p.totalItems > 1
+  // 回收站模式实测：Shell 的 work 总量在递增（0→16→32→40）、已完成值滞后到最后一刻
+  // 才跳到满值，拿它算百分比只会长时间停在 0%。该模式下不报百分比。
+  if (p.mode === 'recycle') return false
+  // Shell 未汇报工作单元、且只有一个目标条目时，百分比无法计算
+  return p.workTotal > 0 || p.totalItems > 1
+})
+const deletePercent = computed(() => {
+  const p = deleteProgress.value
+  if (!p) return 0
+  if (p.phase === 'prepare') {
+    if (p.totalItems === 0) return 0
+    // 声明完成后还有真正的删除，故声明阶段封顶 99%，避免提前显示 100%
+    return Math.min(99, Math.round((p.doneItems / p.totalItems) * 100))
+  }
+  // 首选 Shell 工作单元；未汇报时退回字节比例；两者皆无则显示 0
+  if (p.workTotal > 0) return Math.min(100, Math.round((p.workSofar / p.workTotal) * 100))
+  if (p.totalBytes > 0) return Math.min(100, Math.round((p.doneBytes / p.totalBytes) * 100))
+  return 0
+})
 const showCleanupHistory = ref(false)
 const cleanupHistory = ref<CleanupSnapshot[]>([])
 const cleanupHistoryBusy = ref('')
@@ -309,6 +431,7 @@ let unlisten: UnlistenFn | undefined
 let unlistenFolder: UnlistenFn | undefined
 let unlistenDuplicate: UnlistenFn | undefined
 let unlistenCleanup: UnlistenFn | undefined
+let unlistenDelete: UnlistenFn | undefined
 let noticeTimer: ReturnType<typeof setTimeout> | undefined
 let noticeFadeTimer: ReturnType<typeof setTimeout> | undefined
 let errorTimer: ReturnType<typeof setTimeout> | undefined
@@ -321,6 +444,17 @@ const displayCategories = computed(() => isSystemDrive.value ? result.value?.cat
 const usedPercent = computed(() => currentUsage.value?.total ? Math.round(currentUsage.value.used / currentUsage.value.total * 100) : 0)
 const selectedCleanupItems = computed(() => cleanup.value?.items.filter(item => selectedCleanup.value.includes(item.id)) ?? [])
 const selectedCleanupBytes = computed(() => selectedCleanupItems.value.reduce((sum, item) => sum + item.size, 0))
+/** 删除方式：false = 移入回收站（默认），true = 永久删除。由用户在确认时二选一。 */
+const permanentDelete = ref(false)
+/** 本次永久删除的体积：选永久删除则作用于全部选中项 */
+const selectedPermanentBytes = computed(() => permanentDelete.value ? selectedCleanupBytes.value : 0)
+/** 本次移入回收站的体积 */
+const selectedRecycleBytes = computed(() => permanentDelete.value ? 0 : selectedCleanupBytes.value)
+/** 按钮文案随删除方式变化，动作与结果必须一致 */
+const cleanupActionLabel = computed(() =>
+  permanentDelete.value
+    ? `永久删除 · ${formatSize(selectedCleanupBytes.value)}`
+    : `移入回收站 · ${formatSize(selectedCleanupBytes.value)}`)
 const safeItems = computed(() => cleanup.value?.items.filter(item => item.action === 'safe' && item.size > 0) ?? [])
 const fixedSafeItems = computed(() => cleanup.value?.items.filter(item => item.category === 'fixed' && item.action === 'safe') ?? [])
 const developerItems = computed(() => cleanup.value?.items.filter(item => item.category === 'developer') ?? [])
@@ -336,6 +470,27 @@ const appCacheTotalBytes = computed(() => appCacheItems.value.reduce((sum, item)
 const otherReviewBytes = computed(() => reviewItems.value.reduce((sum, item) => sum + (item.size || 0), 0))
 const selectedHasModelItems = computed(() => selectedCleanupItems.value.some(item => item.requiresStrongConfirm))
 const selectedModelBytes = computed(() => selectedCleanupItems.value.filter(item => item.requiresStrongConfirm).reduce((s, i) => s + i.size, 0))
+
+/**
+ * 批量永久删除的免确认阈值。
+ * 只用字节数一个维度：项数在前端是「清理项」、在后端是「路径数」，两个口径永远对不齐。
+ */
+const BULK_PERMANENT_BYTES = 100 * 1024 * 1024
+const bulkPermanentNeedsConfirm = computed(() => selectedPermanentBytes.value > BULK_PERMANENT_BYTES)
+/** 任一高风险条件成立即需要确认词 */
+const strongConfirmRequired = computed(() => selectedHasModelItems.value || bulkPermanentNeedsConfirm.value)
+const confirmPhraseRequired = computed(() =>
+  selectedHasModelItems.value ? '确认删除模型缓存' : '确认永久删除')
+const confirmPhraseOk = computed(() =>
+  !strongConfirmRequired.value
+  || (modelStrongConfirm.value && modelConfirmPhrase.value.trim() === confirmPhraseRequired.value))
+/** 强确认框标题：按实际构成拼装，不做口语化描述 */
+const strongConfirmSummary = computed(() => {
+  const parts: string[] = []
+  if (selectedHasModelItems.value) parts.push(`模型/应用缓存 ${formatSize(selectedModelBytes.value)}`)
+  if (bulkPermanentNeedsConfirm.value) parts.push(`永久删除 ${formatSize(selectedPermanentBytes.value)} · ${formatCount(selectedCleanupItems.value.length)} 项`)
+  return parts.join(' · ')
+})
 const systemItems = computed(() => cleanup.value?.items.filter(item => item.action === 'system') ?? [])
 /** 当前 Tab 可见条目 */
 const visibleCleanupItems = computed(() => {
@@ -350,6 +505,7 @@ const visibleCleanupItems = computed(() => {
   return []
 })
 /** 本类可一键勾选：safe 且非强确认 */
+/** 可一键勾选的条目：低风险且已估出体积、无需强确认。 */
 const selectableInTab = computed(() => {
   const tab = cleanupTab.value
   const pool = tab === 'all'
@@ -429,7 +585,7 @@ const selectedDuplicateBytes = computed(() => {
   let total = 0
   for (const group of duplicateReport.value.groups) {
     for (const file of group.files) {
-      if (selectedDuplicatePaths.value.includes(file)) total += group.size
+      if (selectedDuplicatePaths.value.includes(file.path)) total += group.size
     }
   }
   return total
@@ -753,6 +909,18 @@ function formatSize(bytes = 0) {
 }
 
 function formatCount(value = 0) { return new Intl.NumberFormat('zh-CN').format(value) }
+
+/** 清理结果摘要：按处置方式分别列出，永久删除与移入回收站不混算。 */
+function cleanupOutcomeText(result: CleanupResult): string {
+  const parts: string[] = []
+  if (result.permanentlyFreedBytes > 0) {
+    parts.push(`永久删除 ${formatSize(result.permanentlyFreedBytes)} · ${formatCount(result.permanentlyDeletedFiles)} 项`)
+  }
+  if (result.movedToRecycleBytes > 0) {
+    parts.push(`移入回收站 ${formatSize(result.movedToRecycleBytes)} · ${formatCount(result.movedToRecycleFiles)} 项`)
+  }
+  return parts.join(' · ')
+}
 
 function refreshActivityLog() {
   activityLog.value = loadActivityLog()
@@ -1108,6 +1276,7 @@ function advancedSettings(): AdvancedSettings {
     cleanupBlacklist: cleanupBlacklist.value,
     largeFileMb: largeFileMb.value,
     scanThreads: scanThreads.value,
+    deleteWorkers: deleteWorkers.value,
     snapshotLimit: snapshotLimit.value,
     reportDirectory: reportDirectory.value,
     recyclePolicy: recyclePolicy.value,
@@ -1121,6 +1290,7 @@ function loadAdvancedSettings() {
     cleanupBlacklist.value = Array.isArray(saved.cleanupBlacklist) ? saved.cleanupBlacklist.filter(value => typeof value === 'string') : []
     largeFileMb.value = [50, 100, 500, 1024].includes(saved.largeFileMb ?? 0) ? saved.largeFileMb! : 100
     scanThreads.value = [2, 4, 6, 8].includes(saved.scanThreads ?? 0) ? saved.scanThreads! : 6
+    deleteWorkers.value = [0, 1, 2, 4, 6, 8].includes(saved.deleteWorkers ?? -1) ? saved.deleteWorkers! : 0
     snapshotLimit.value = [10, 30, 60, 100].includes(saved.snapshotLimit ?? 0) ? saved.snapshotLimit! : 30
     reportDirectory.value = typeof saved.reportDirectory === 'string' ? saved.reportDirectory : ''
     recyclePolicy.value = saved.recyclePolicy === 'direct' ? 'direct' : 'confirm'
@@ -1262,14 +1432,14 @@ async function loadCleanup() {
         ...(isC
           ? [
               { id: 'user-temp', name: '用户临时文件', description: '应用安装、解压和运行产生的过期临时文件', path: 'C:\\Users\\User\\AppData\\Local\\Temp', size: 1_827_160_064, fileCount: 2841, action: 'safe' as const, risk: 'low' as const, category: 'fixed' as const },
-              { id: 'browser-cache', name: '浏览器缓存', description: 'Chrome 与 Edge 可重新下载的网页缓存，清理前建议关闭浏览器', path: 'C:\\Users\\User\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache', size: 2_521_653_248, fileCount: 1743, action: 'safe' as const, risk: 'low' as const, category: 'fixed' as const },
+              { id: 'browser-cache', name: '浏览器缓存', description: 'Chrome Chrome 与 Edge 可重新下载的网页缓存', path: 'C:\\Users\\User\\AppData\\Local\\Google\\Chrome\\User Data\\Default\\Cache', size: 2_521_653_248, fileCount: 1743, action: 'safe' as const, risk: 'low' as const, category: 'fixed' as const },
               { id: 'crash-dumps', name: '程序崩溃转储', description: '用于故障诊断的旧转储文件，不影响程序正常运行', path: 'C:\\Users\\User\\AppData\\Local\\CrashDumps', size: 214_589_440, fileCount: 8, action: 'safe' as const, risk: 'low' as const, category: 'fixed' as const },
-              { id: 'large-downloads', name: '下载目录大文件', description: '下载目录中超过 100 MB 的内容，需要确认用途后手动处理', path: 'C:\\Users\\User\\Downloads', size: 12_884_901_888, fileCount: 11, action: 'review' as const, risk: 'medium' as const, category: 'fixed' as const },
-              { id: 'windows-storage', name: 'Windows 系统清理', description: '更新缓存、旧系统文件和回收站应交给 Windows 存储设置处理', path: 'Windows 设置 > 系统 > 存储 > 临时文件', size: 0, fileCount: 0, action: 'system' as const, risk: 'medium' as const, category: 'fixed' as const },
+              { id: 'large-downloads', name: '下载目录大文件', description: '下载目录中超过 100 MB 的内容', path: 'C:\\Users\\User\\Downloads', size: 12_884_901_888, fileCount: 11, action: 'review' as const, risk: 'medium' as const, category: 'fixed' as const },
+              { id: 'windows-storage', name: 'Windows 系统清理', description: '交 Windows 存储设置处理', path: 'Windows 设置 > 系统 > 存储 > 临时文件', size: 0, fileCount: 0, action: 'system' as const, risk: 'medium' as const, category: 'fixed' as const },
             ]
           : []),
-        { id: `dev:${drive}\\Projects\\app\\node_modules`, name: 'Node.js 依赖 · node_modules', description: '前端/Node 依赖目录；邻居验证通过；将整目录移入回收站，可还原', path: `${drive}\\Projects\\app\\node_modules`, size: 2_147_483_648, fileCount: 42000, action: 'safe', risk: 'low', category: 'developer' },
-        { id: `dev:${drive}\\Projects\\rust-app\\target`, name: '构建产物 (target) · target', description: 'Rust 构建输出；邻居验证通过；将整目录移入回收站，可还原', path: `${drive}\\Projects\\rust-app\\target`, size: 1_610_612_736, fileCount: 18000, action: 'safe', risk: 'low', category: 'developer' },
+        { id: `dev:${drive}\\Projects\\app\\node_modules`, name: 'Node.js 依赖 · node_modules', description: '前端/Node 依赖目录；邻居验证通过；可由 npm install 重建', path: `${drive}\\Projects\\app\\node_modules`, size: 2_147_483_648, fileCount: 42000, action: 'safe', risk: 'low', category: 'developer', evidence: ['目录名 node_modules 命中可重建规则', '旁侧存在 package.json / package-lock.json', '未检出项目级源码标记', '最近修改于 14 天前'], rebuildCommand: 'npm install（或 pnpm install / yarn / bun install）' },
+        { id: `dev:${drive}\\Projects\\rust-app\\target`, name: '构建产物 (target) · target', description: 'Rust 构建输出；邻居验证通过；可由 cargo build 重建', path: `${drive}\\Projects\\rust-app\\target`, size: 1_610_612_736, fileCount: 18000, action: 'safe', risk: 'low', category: 'developer', evidence: ['目录名 target 命中可重建规则', '旁侧存在 Cargo.toml', '未检出项目级源码标记', '最近修改于 3 天前'], rebuildCommand: 'cargo build（Java 项目用 mvn package / gradle build）' },
       ],
     }
     preview.developerBytes = preview.items.filter(i => i.category === 'developer').reduce((s, i) => s + i.size, 0)
@@ -1283,6 +1453,8 @@ async function loadCleanup() {
   }
   loadingCleanup.value = true
   try {
+    // 第一步：只要固定白名单。实测 3ms 就返回，而开发/工具/AI 要 30 秒以上。
+    // 先把用户真正会操作的部分放出来，慢分类随后补齐，不让首屏等 30 秒。
     let report: CleanupReport
     try {
       report = await invoke<CleanupReport>('analyze_cleanup', {
@@ -1290,11 +1462,32 @@ async function loadCleanup() {
         options: {
           blacklist: cleanupBlacklist.value,
           protectPrefixes: buildProtectPrefixes(),
+          fast: true,
+        },
+      })
+      if (requestId !== cleanupRequestId || selectedDrive.value !== drive) return
+      cleanup.value = filterCleanupForDrive(report, drive)
+      cleanupByDrive.value = { ...cleanupByDrive.value, [drive]: cleanup.value }
+      selectedCleanup.value = cleanup.value.items
+        .filter(item => item.action === 'safe' && item.category === 'fixed' && item.size > 0)
+        .map(item => item.id)
+      selectedCleanupByDrive.value = { ...selectedCleanupByDrive.value, [drive]: [...selectedCleanup.value] }
+      loadingCleanup.value = false
+      // 第二步：完整分析（慢分类），到达后覆盖
+      cleanupDetailsLoading.value = true
+      report = await invoke<CleanupReport>('analyze_cleanup', {
+        drive,
+        options: {
+          blacklist: cleanupBlacklist.value,
+          protectPrefixes: buildProtectPrefixes(),
+          fast: false,
         },
       })
     } catch {
       // 兼容旧参数签名
       report = await invoke<CleanupReport>('analyze_cleanup', { drive })
+    } finally {
+      cleanupDetailsLoading.value = false
     }
     // 丢弃过期请求，避免从 C 切到 E 时旧结果写回
     if (requestId !== cleanupRequestId || selectedDrive.value !== drive) return
@@ -1341,6 +1534,8 @@ function persistCurrentDriveState() {
 
 async function selectDrive(drive: string) {
   if (drive === selectedDrive.value) return
+  // 切盘即作废尚未执行的延迟清理，避免按旧盘的选择落到新盘
+  cancelPendingCleanup()
   persistCurrentDriveState()
   selectedDrive.value = drive
   // 恢复该盘上次完整扫描与清理结果；无缓存则空状态，需重新扫描
@@ -1533,9 +1728,19 @@ function buildPreviewDuplicates(scope: string): DuplicateReport {
     elapsedMs: 12_840,
     skippedItems: 2,
     groups: [
-      { hash: '7a9f0b22d52c6ea8660f...', size: 6_442_450_944, wastedBytes: 6_442_450_944, files: [`${scope}Backups\\archive.iso`, `${scope}Downloads\\archive-copy.iso`] },
-      { hash: '2cf24dba5fb0a30e26e8...', size: 4_831_838_208, wastedBytes: 4_831_838_208, files: [`${scope}Media\\video-final.mkv`, `${scope}Media\\export\\video-final.mkv`] },
-      { hash: '486ea46224d1bb4fb680...', size: 2_201_182_208, wastedBytes: 4_402_364_416, files: [`${scope}Projects\\assets.zip`, `${scope}Backups\\assets.zip`, `${scope}Downloads\\assets (1).zip`] },
+      { hash: '7a9f0b22d52c6ea8660f...', size: 6_442_450_944, wastedBytes: 6_442_450_944, files: [
+        { path: `${scope}Backups\\archive.iso`, modifiedDays: 240, drive: scope.slice(0, 2) },
+        { path: `${scope}Downloads\\archive-copy.iso`, modifiedDays: 30, drive: scope.slice(0, 2) },
+      ] },
+      { hash: '2cf24dba5fb0a30e26e8...', size: 4_831_838_208, wastedBytes: 4_831_838_208, files: [
+        { path: `${scope}Media\\video-final.mkv`, modifiedDays: 90, drive: scope.slice(0, 2) },
+        { path: `${scope}Media\\export\\video-final.mkv`, modifiedDays: 12, drive: scope.slice(0, 2) },
+      ] },
+      { hash: '486ea46224d1bb4fb680...', size: 2_201_182_208, wastedBytes: 4_402_364_416, files: [
+        { path: `${scope}Projects\\assets.zip`, modifiedDays: 120, drive: scope.slice(0, 2) },
+        { path: `${scope}Backups\\assets.zip`, modifiedDays: 200, drive: scope.slice(0, 2) },
+        { path: `${scope}Downloads\\assets (1).zip`, modifiedDays: 15, drive: scope.slice(0, 2) },
+      ] },
     ],
   }
 }
@@ -1601,17 +1806,79 @@ function toggleDuplicatePath(path: string) {
     : [...selectedDuplicatePaths.value, path]
 }
 
+type KeepStrategy = 'userdir' | 'oldest' | 'newest' | 'shortest'
+/** 保留策略：决定同组内哪个副本被留下 */
+const keepStrategy = ref<KeepStrategy>('userdir')
+const keepStrategies: { id: KeepStrategy; label: string }[] = [
+  { id: 'userdir', label: '用户目录优先' },
+  { id: 'oldest', label: '最旧' },
+  { id: 'newest', label: '最新' },
+  { id: 'shortest', label: '路径最短' },
+]
+/** 用户数据目录永远优先保留，不受策略影响 */
+const USER_DIR_HINTS = ['\\documents\\', '\\pictures\\', '\\videos\\', '\\desktop\\', '\\music\\']
+
+function inUserDir(path: string): boolean {
+  const lower = path.toLowerCase()
+  return USER_DIR_HINTS.some(hint => lower.includes(hint))
+}
+
+/** 策略打分，越小越优先被保留 */
+function strategyScore(file: DuplicateFile, strategy: KeepStrategy): number {
+  const days = file.modifiedDays ?? Number.MAX_SAFE_INTEGER
+  switch (strategy) {
+    case 'oldest': return days
+    case 'newest': return -days
+    default: return file.path.split('\\').length
+  }
+}
+
+/** 选出应保留的副本：用户目录优先 → 策略 → 路径序兜底 */
+function pickKeeper(files: DuplicateFile[], strategy: KeepStrategy): DuplicateFile {
+  return [...files].sort((a, b) => {
+    const ua = inUserDir(a.path) ? 0 : 1
+    const ub = inUserDir(b.path) ? 0 : 1
+    if (ua !== ub) return ua - ub
+    const diff = strategyScore(a, strategy) - strategyScore(b, strategy)
+    if (diff !== 0) return diff
+    return a.path.localeCompare(b.path)
+  })[0]
+}
+
+/**
+ * 计算某组应删除的副本。
+ * 硬保护：跨盘时每个盘至少保留 1 个，避免把某块盘上的唯一副本删掉。
+ */
+function planGroup(group: DuplicateGroup, strategy: KeepStrategy): { keep: string[]; remove: string[] } {
+  const byDrive = new Map<string, DuplicateFile[]>()
+  for (const file of group.files) {
+    const list = byDrive.get(file.drive) ?? []
+    list.push(file)
+    byDrive.set(file.drive, list)
+  }
+  const keep: string[] = []
+  for (const files of byDrive.values()) {
+    keep.push(pickKeeper(files, strategy).path)
+  }
+  const keepSet = new Set(keep)
+  return { keep, remove: group.files.filter(f => !keepSet.has(f.path)).map(f => f.path) }
+}
+
 function selectDuplicateCopies() {
   if (!duplicateReport.value) return
   const copies: string[] = []
   for (const group of duplicateReport.value.groups) {
-    // 保留每组第一个，其余作副本
-    copies.push(...group.files.slice(1))
+    copies.push(...planGroup(group, keepStrategy.value).remove)
   }
   selectedDuplicatePaths.value = copies
   showNotice(copies.length
-    ? `已选择 ${copies.length} 个重复副本（每组保留 1 个），可预览或移入回收站`
+    ? `已选择 ${copies.length} 个重复副本（每盘保留 1 个）`
     : '没有可选择的重复副本')
+}
+
+/** 切换策略后即时重算选中项，用户仍可逐组微调 */
+function applyKeepStrategy() {
+  selectDuplicateCopies()
 }
 
 function clearDuplicateSelection() {
@@ -1628,7 +1895,7 @@ function selectTypedFiles() {
 }
 
 function selectGroupCopies(group: DuplicateGroup) {
-  selectedDuplicatePaths.value = [...new Set([...selectedDuplicatePaths.value, ...group.files.slice(1)])]
+  selectedDuplicatePaths.value = [...new Set([...selectedDuplicatePaths.value, ...planGroup(group, keepStrategy.value).remove])]
 }
 function goCleanupFromOverview() {
   page.value = 'cleanup'
@@ -1677,15 +1944,24 @@ function goMediaFromType(kind: string) {
 
 function openDuplicateGroupInExplorer(group: DuplicateGroup) {
   const first = group.files[0]
-  if (first) void openPath(first, true)
+  if (first) void openPath(first.path, true)
 }
 
 function requestRecycleFiles(source: 'files' | 'duplicates') {
   recycleSource.value = source
   const paths = source === 'duplicates' ? selectedDuplicatePaths.value : selectedFilePaths.value
   if (!paths.length) {
-    showNotice('请先勾选要处理的文件')
+    showNotice('先勾选文件')
     return
+  }
+  // 重复文件：任何一组都不允许被全部选中，否则该内容将彻底消失。
+  if (source === 'duplicates' && duplicateReport.value) {
+    const selected = new Set(paths)
+    const wiped = duplicateReport.value.groups.find(group => group.files.every(file => selected.has(file.path)))
+    if (wiped) {
+      showNotice(`有 ${wiped.files.length} 个副本的整组被全部选中，每组至少要保留 1 个`)
+      return
+    }
   }
   if (recyclePolicy.value === 'direct') {
     void runRecycleFiles()
@@ -1727,7 +2003,7 @@ async function runRecycleFiles() {
       if (duplicateReport.value) {
         const removed = new Set(paths)
         const groups = duplicateReport.value.groups
-          .map(group => ({ ...group, files: group.files.filter(file => !removed.has(file)) }))
+          .map(group => ({ ...group, files: group.files.filter(file => !removed.has(file.path)) }))
           .filter(group => group.files.length > 1)
           .map(group => ({
             ...group,
@@ -1768,7 +2044,7 @@ async function previewRecycleFiles(source: 'files' | 'duplicates') {
   recycleSource.value = source
   const count = recycleTargetPaths.value.length
   if (!count) {
-    showNotice('请先勾选文件')
+    showNotice('先勾选文件')
     return
   }
   showNotice(`预览（不删除）：将移入回收站 ${formatCount(count)} 个文件，约 ${formatSize(recycleTargetBytes.value)}`)
@@ -1850,63 +2126,239 @@ async function previewCleanup() {
       drive: selectedDrive.value,
       ids: selectedCleanup.value,
       dryRun: true,
-      options: { blacklist: cleanupBlacklist.value, protectPrefixes: buildProtectPrefixes() },
+      options: { blacklist: cleanupBlacklist.value, protectPrefixes: buildProtectPrefixes(), permanent: permanentDelete.value },
     })
-    const hot = cleaned.skippedHot ? `，热保护将跳过 ${formatCount(cleaned.skippedHot)} 项` : ''
-    const fail = cleaned.failedItems ? `，约 ${formatCount(cleaned.failedItems)} 项可能失败` : ''
-    showNotice(`预览（不删除）：将移入回收站约 ${formatSize(cleaned.freedBytes)}（约 ${formatCount(cleaned.deletedFiles)} 项）${hot}${fail}`)
+    const segments = [
+      cleanupOutcomeText(cleaned),
+      cleaned.skippedHot ? `热保护将跳过 ${formatCount(cleaned.skippedHot)} 项` : '',
+      cleaned.failedItems ? `约 ${formatCount(cleaned.failedItems)} 项可能失败` : '',
+    ].filter(Boolean)
+    showNotice(`预览（不删除）：${segments.join(' · ') || '无可处理项'}`)
   } catch (value) { handleError(value) }
   finally { previewingCleanup.value = false }
 }
 
-async function runCleanup() {
+/** 确认后不立即删除，先进延迟队列，期间可撤销（此时尚未触碰磁盘，撤销零成本）。 */
+function runCleanup() {
   if (!selectedCleanup.value.length) return
-  if (selectedHasModelItems.value) {
-    if (!modelStrongConfirm.value) {
-      showNotice('请先勾选风险确认')
+  if (strongConfirmRequired.value && !confirmPhraseOk.value) {
+    showNotice(modelStrongConfirm.value ? `请输入确认词：${confirmPhraseRequired.value}` : '先勾选风险确认')
+    return
+  }
+  confirmCleanup.value = false
+  startPendingCleanup()
+}
+
+function stopPendingCleanupTimer() {
+  if (pendingCleanupTimer !== undefined) {
+    clearInterval(pendingCleanupTimer)
+    pendingCleanupTimer = undefined
+  }
+}
+
+function startPendingCleanup() {
+  stopPendingCleanupTimer()
+  // 在此刻冻结「删哪些、怎么删、哪块盘」，后续任何改动都不影响本次批次
+  const snapshot: PendingCleanupSnapshot = {
+    ids: [...selectedCleanup.value],
+    permanent: permanentDelete.value,
+    drive: selectedDrive.value,
+  }
+  pendingSnapshot = snapshot
+  if (CLEANUP_DELAY_SECONDS <= 0) {
+    pendingSnapshot = null
+    void executeCleanup(snapshot)
+    return
+  }
+  pendingCleanup.value = { seconds: CLEANUP_DELAY_SECONDS, permanent: snapshot.permanent }
+  pendingCleanupTimer = window.setInterval(() => {
+    const current = pendingCleanup.value
+    if (!current) {
+      stopPendingCleanupTimer()
       return
     }
-    if (modelConfirmPhrase.value.trim() !== '确认删除模型缓存') {
-      showNotice('请输入确认词：确认删除模型缓存')
-      return
+    current.seconds -= 1
+    if (current.seconds <= 0) {
+      stopPendingCleanupTimer()
+      pendingCleanup.value = null
+      const snapshot = pendingSnapshot
+      pendingSnapshot = null
+      void executeCleanup(snapshot)
     }
+  }, 1000)
+}
+
+/** 撤销：仅取消尚未开始的批次 */
+function cancelPendingCleanup() {
+  stopPendingCleanupTimer()
+  pendingCleanup.value = null
+  pendingSnapshot = null
+}
+
+function runPendingCleanupNow() {
+  stopPendingCleanupTimer()
+  pendingCleanup.value = null
+  const snapshot = pendingSnapshot
+  pendingSnapshot = null
+  void executeCleanup(snapshot)
+}
+
+async function openReceipts() {
+  showReceipts.value = true
+  expandedReceipt.value = null
+  if (!isTauri) {
+    receipts.value = []
+    return
+  }
+  receiptsLoading.value = true
+  try {
+    receipts.value = await invoke<DeletionReceipt[]>('list_deletion_receipts')
+  } catch (value) {
+    handleError(value)
+  } finally {
+    receiptsLoading.value = false
+  }
+}
+
+function toggleReceipt(id: string) {
+  expandedReceipt.value = expandedReceipt.value === id ? null : id
+}
+
+async function copyReceipts() {
+  if (!isTauri) return
+  try {
+    const text = await invoke<string>('export_deletion_receipts')
+    await navigator.clipboard.writeText(text)
+    showNotice(`已复制 ${formatCount(receipts.value.length)} 条凭证`)
+  } catch (value) {
+    handleError(value)
+  }
+}
+
+async function loadRecycleHealth() {
+  if (!isTauri) {
+    recycleHealth.value = { drives: [], totalOrphans: 0, totalOrphanBytes: 0 }
+    return
+  }
+  recycleHealthLoading.value = true
+  try {
+    recycleHealth.value = await invoke<RecycleHealth>('recycle_health')
+  } catch (value) {
+    handleError(value)
+  } finally {
+    recycleHealthLoading.value = false
+  }
+}
+
+/** 两步确认：5 秒内再次点击执行。 */
+async function purgeOrphans() {
+  if (!purgeArmed.value) {
+    purgeArmed.value = true
+    window.setTimeout(() => { purgeArmed.value = false }, 5000)
+    return
+  }
+  purgeArmed.value = false
+  if (!isTauri) return
+  try {
+    const result = await invoke<{ removed: number; failed: number }>('purge_recycle_orphans')
+    const fail = result.failed ? ` · 失败 ${formatCount(result.failed)} 个` : ''
+    showNotice(`已清理 ${formatCount(result.removed)} 个孤儿索引${fail}`)
+    await loadRecycleHealth()
+  } catch (value) {
+    handleError(value)
+  }
+}
+
+/** 中止当前清理：已处理的项保留，未处理的不再执行。 */
+async function cancelCleanup() {
+  if (!isTauri) return
+  cancelling.value = true
+  try {
+    const ok = await invoke<boolean>('cancel_cleanup')
+    if (!ok) showNotice('当前没有正在执行的清理')
+  } catch (value) {
+    handleError(value)
+  } finally {
+    cancelling.value = false
+  }
+}
+
+async function executeCleanup(snapshot: PendingCleanupSnapshot | null = null) {
+  // 有快照就严格按快照执行——倒计时期间列表被改动也不影响本次批次
+  const ids = snapshot ? snapshot.ids : [...selectedCleanup.value]
+  const permanent = snapshot ? snapshot.permanent : permanentDelete.value
+  const drive = snapshot ? snapshot.drive : selectedDrive.value
+  if (!ids.length) return
+  if (snapshot && snapshot.drive !== selectedDrive.value) {
+    pendingCleanup.value = null
+    showNotice('盘符已切换，本次清理已取消')
+    return
   }
   cleaning.value = true
   error.value = ''
   try {
     const cleaned = await invoke<CleanupResult>('clean_items', {
-      drive: selectedDrive.value,
-      ids: selectedCleanup.value,
+      drive,
+      ids,
       dryRun: false,
       options: {
         blacklist: cleanupBlacklist.value,
         protectPrefixes: buildProtectPrefixes(),
-        strongConfirm: !selectedHasModelItems.value || modelStrongConfirm.value,
+        // 走快照说明确认框已校验过，无需再次要求
+        strongConfirm: snapshot ? true : (!selectedHasModelItems.value || modelStrongConfirm.value),
+        bulkConfirm: snapshot ? true : (!bulkPermanentNeedsConfirm.value || modelStrongConfirm.value),
+        permanent,
+        workers: deleteWorkers.value || undefined,
       },
     })
-    confirmCleanup.value = false
-    const hot = cleaned.skippedHot ? `，热保护跳过 ${formatCount(cleaned.skippedHot)} 项` : ''
-    const fail = cleaned.failedItems ? `，跳过 ${formatCount(cleaned.failedItems)} 个占用或无权限项目` : ''
-    const cleanedNames = selectedCleanupItems.value.map(item =>
-      `${item.name}${item.category === 'developer' ? '（开发）' : item.category === 'app' ? '（应用）' : item.category === 'toolai' ? '（工具/AI）' : ''} · ${formatSize(item.size)} · ${item.path}`,
-    )
+    // 结果片段拼装：全被跳过时不能出现以逗号开头的提示
+    const segments = [
+      cleaned.aborted ? '已中止' : '',
+      cleanupOutcomeText(cleaned),
+      cleaned.skippedHot ? `热保护跳过 ${formatCount(cleaned.skippedHot)} 项` : '',
+      cleaned.failedItems ? `跳过 ${formatCount(cleaned.failedItems)} 项（占用/权限/已不存在/系统保护）` : '',
+    ].filter(Boolean)
+    const resultText = segments.length ? segments.join(' · ') : '无变更'
+    // 清单按快照 ids 取，确保日志记录的就是本次实际处理的项
+    const itemsById = new Map((cleanup.value?.items ?? []).map(item => [item.id, item]))
+    const cleanedNames = ids
+      .map(id => itemsById.get(id))
+      .filter((item): item is CleanupItem => !!item)
+      .map(item =>
+        `${item.name}${item.category === 'developer' ? '（开发）' : item.category === 'app' ? '（应用）' : item.category === 'toolai' ? '（工具/AI）' : ''} · ${formatSize(item.size)} · ${item.path}`,
+      )
     const cleanedDetail = detailedActivityLog.value
       ? formatDetailLines([
-          `盘符 ${selectedDrive.value}`,
-          `释放约 ${formatSize(cleaned.freedBytes)} · ${formatCount(cleaned.deletedFiles)} 项`,
+          `盘符 ${drive}`,
+          cleanupOutcomeText(cleaned),
           ...cleanedNames,
         ])
-      : `盘符 ${selectedDrive.value} · 约 ${formatCount(cleaned.deletedFiles)} 项${hot}${fail}`
+      : `盘符 ${drive} · ${resultText}`
     showNotice(
-      `已移入回收站 ${formatSize(cleaned.freedBytes)}（约 ${formatCount(cleaned.deletedFiles)} 项）${hot}${fail}。可在回收站还原。`,
+      resultText,
       4200,
       'cleanup',
       cleanedDetail,
-      { drive: selectedDrive.value, deletedFiles: cleaned.deletedFiles, freedBytes: cleaned.freedBytes },
+      {
+        drive: selectedDrive.value,
+        movedToRecycleFiles: cleaned.movedToRecycleFiles,
+        movedToRecycleBytes: cleaned.movedToRecycleBytes,
+        permanentlyDeletedFiles: cleaned.permanentlyDeletedFiles,
+        permanentlyFreedBytes: cleaned.permanentlyFreedBytes,
+      },
     )
     await Promise.all([loadCleanup(), refreshUsage()])
   } catch (value) { handleError(value) }
-  finally { cleaning.value = false }
+  finally {
+    cleaning.value = false
+    cleanupProgress.value = null
+    // 保留最后一次进度一会儿：小体量删除瞬间完成，立刻清空会让进度条一闪就没，
+    // 用户只会觉得"根本没有进度条"。
+    const token = ++deleteProgressToken
+    window.setTimeout(() => {
+      if (token === deleteProgressToken) deleteProgress.value = null
+    }, 900)
+  }
 }
 
 async function loadRecycleBin() {
@@ -1937,7 +2389,7 @@ async function openSystemRecycleBin() {
 async function emptySystemRecycleBin() {
   if (!confirmEmptySystemBin.value) {
     confirmEmptySystemBin.value = true
-    showNotice('再次点击「清空系统回收站」才真正清空（影响所有磁盘）', 3500, 'notice')
+    showNotice('再次点击确认清空（影响所有磁盘）', 3500, 'notice')
     if (emptyBinConfirmTimer) clearTimeout(emptyBinConfirmTimer)
     emptyBinConfirmTimer = window.setTimeout(() => { confirmEmptySystemBin.value = false }, 3500)
     return
@@ -2412,7 +2864,7 @@ async function checkUpdates(silent = false) {
 }
 
 watch(
-  [exclusionPaths, cleanupBlacklist, largeFileMb, scanThreads, snapshotLimit, reportDirectory, recyclePolicy, autoCheckUpdates],
+  [exclusionPaths, cleanupBlacklist, largeFileMb, scanThreads, deleteWorkers, snapshotLimit, reportDirectory, recyclePolicy, autoCheckUpdates],
   persistAdvancedSettings,
   { deep: true },
 )
@@ -2483,8 +2935,8 @@ onMounted(async () => {
   applyDensity(savedDensity && ['compact', 'comfortable'].includes(savedDensity) ? savedDensity : 'comfortable')
   const savedGlass = Number(localStorage.getItem('disk-analyzer-glass-strength') || '48')
   applyGlassStrength(Number.isFinite(savedGlass) ? savedGlass : 48)
-  const savedBorder = Number(localStorage.getItem('disk-analyzer-border-strength') || '42')
-  applyBorderStrength(Number.isFinite(savedBorder) ? savedBorder : 42)
+  const savedBorder = Number(localStorage.getItem('disk-analyzer-border-strength') || '15')
+  applyBorderStrength(Number.isFinite(savedBorder) ? savedBorder : 15)
   sidebarCollapsed.value = localStorage.getItem('disk-analyzer-sidebar-collapsed') === 'true'
   window.addEventListener('keydown', onGlobalKeydown)
   if (isTauri) {
@@ -2492,6 +2944,16 @@ onMounted(async () => {
     unlistenFolder = await listen<ScanProgress>('folder-progress', event => { folderProgress.value = event.payload })
     unlistenDuplicate = await listen<ScanProgress>('duplicate-progress', event => { duplicateProgress.value = event.payload })
     unlistenCleanup = await listen<{ message: string; percent: number }>('cleanup-progress', event => { cleanupProgress.value = event.payload })
+    unlistenDelete = await listen<{
+      mode: 'permanent' | 'recycle'
+      doneItems: number
+      totalItems: number
+      doneBytes: number
+      totalBytes: number
+      workTotal: number
+      workSofar: number
+      currentPath: string
+    }>('delete-progress', event => { deleteProgress.value = event.payload })
   }
   await loadDrives()
   // 清理分析只在「完整扫描」完成后执行，启动/换盘不扫
@@ -2500,7 +2962,8 @@ onMounted(async () => {
   if (autoCheckUpdates.value) void checkUpdates(true)
 })
 onBeforeUnmount(() => {
-  unlisten?.(); unlistenFolder?.(); unlistenDuplicate?.(); unlistenCleanup?.()
+  unlisten?.(); unlistenFolder?.(); unlistenDuplicate?.(); unlistenCleanup?.(); unlistenDelete?.()
+  stopPendingCleanupTimer()
   window.removeEventListener('keydown', onGlobalKeydown)
   if (noticeTimer) clearTimeout(noticeTimer)
   if (noticeFadeTimer) clearTimeout(noticeFadeTimer)
@@ -2511,6 +2974,7 @@ onBeforeUnmount(() => {
 watch(toolsTab, (t) => {
   if (t === 'services') startSystemSampling()
   else stopSystemSampling()
+  if (t === 'recycle' && !recycleHealth.value) void loadRecycleHealth()
 })
 watch(page, (p) => {
   if (p === 'tools' && toolsTab.value === 'services') startSystemSampling()
@@ -2628,7 +3092,7 @@ watch(page, (p) => {
               <div class="quick-card-title"><b>开关</b><small>常用行为</small></div>
               <div class="quick-toggles">
                 <label class="quick-toggle"><span><b>启动检查更新</b><small>打开应用时查询版本</small></span><button type="button" class="toggle-switch" role="switch" :aria-checked="autoCheckUpdates" :class="{ active: autoCheckUpdates }" @click="autoCheckUpdates = !autoCheckUpdates"><i /></button></label>
-                <label class="quick-toggle"><span><b>回收站每次确认</b><small>关闭则直接移入回收站</small></span><button type="button" class="toggle-switch" role="switch" :aria-checked="recyclePolicy === 'confirm'" :class="{ active: recyclePolicy === 'confirm' }" @click="recyclePolicy = recyclePolicy === 'confirm' ? 'direct' : 'confirm'"><i /></button></label>
+                <label class="quick-toggle"><span><b>删除前确认</b><small>关闭则跳过确认直接执行</small></span><button type="button" class="toggle-switch" role="switch" :aria-checked="recyclePolicy === 'confirm'" :class="{ active: recyclePolicy === 'confirm' }" @click="recyclePolicy = recyclePolicy === 'confirm' ? 'direct' : 'confirm'"><i /></button></label>
                 <label class="quick-toggle"><span><b>详细活动记录</b><small>清理/回收写入清单，更占本地存储</small></span><button type="button" class="toggle-switch" role="switch" :aria-checked="detailedActivityLog" :class="{ active: detailedActivityLog }" @click="toggleDetailedActivityLog"><i /></button></label>
               </div>
             </section>
@@ -2703,6 +3167,7 @@ watch(page, (p) => {
             <button :class="{ active: toolsTab === 'ports' }" @click="toolsTab = 'ports'; loadPorts()"><span class="tools-nav-icon"><RadioTower :size="18" /></span><span class="tools-nav-copy"><b>端口占用</b><small>哪些进程占用了端口</small></span><ChevronRight :size="15" /></button>
             <button :class="{ active: toolsTab === 'services' }" @click="toolsTab = 'services'; loadServices()"><span class="tools-nav-icon"><Server :size="18" /></span><span class="tools-nav-copy"><b>系统服务</b><small>实时负载与启停控制</small></span><ChevronRight :size="15" /></button>
             <button :class="{ active: toolsTab === 'processes' }" @click="toolsTab = 'processes'; loadProcesses()"><span class="tools-nav-icon"><AppWindow :size="18" /></span><span class="tools-nav-copy"><b>进程管理</b><small>CPU / 内存实时视图</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'recycle' }" @click="toolsTab = 'recycle'; loadRecycleHealth()"><span class="tools-nav-icon"><ShieldCheck :size="18" /></span><span class="tools-nav-copy"><b>回收站索引</b><small>数据与索引配对检查</small></span><ChevronRight :size="15" /></button>
           </nav>
 
           <template v-if="toolsTab === 'startup'">
@@ -2766,7 +3231,7 @@ watch(page, (p) => {
                   </button>
                 </div>
               </div>
-              <p class="panel-footnote">共 {{ filteredPorts.length }} 条 · 「结束进程」以 taskkill /F 强制终止，请勿结束关键系统进程。</p>
+              <p class="panel-footnote">共 {{ filteredPorts.length }} 条 · 「结束进程」以 taskkill /F 仅结束非系统关键进程。</p>
             </section>
           </template>
 
@@ -2808,10 +3273,37 @@ watch(page, (p) => {
                   <div v-if="!filteredServices.length" class="empty-state"><p>没有匹配的服务</p></div>
                 </div>
               </template>
-              <p class="panel-footnote">启动/停止服务需要管理员权限：无权限时请右键应用图标「以管理员身份运行」。</p>
+              <p class="panel-footnote">启动/停止服务需管理员权限。</p>
             </section>
           </template>
 
+          <template v-else-if="toolsTab === 'recycle'">
+            <section class="cleanup-list panel">
+              <div class="cleanup-toolbar">
+                <div><h2>回收站索引</h2><p>数据文件（$R）与索引记录（$I）的配对情况。孤儿索引会让资源管理器打开回收站变慢。</p></div>
+                <div class="cleanup-actions">
+                  <button class="button secondary" :disabled="recycleHealthLoading" @click="loadRecycleHealth"><LoaderCircle v-if="recycleHealthLoading" :size="16" class="spin" /><Search v-else :size="16" /> 重新检查</button>
+                  <button class="button danger" :disabled="!recycleHealth?.totalOrphans" @click="purgeOrphans">{{ purgeArmed ? '再次点击确认' : '清理孤儿索引' }}</button>
+                </div>
+              </div>
+              <div v-if="recycleHealth && recycleHealth.drives.length" class="table-wrap">
+                <table>
+                  <thead><tr><th>盘符</th><th>索引 $I</th><th>数据 $R</th><th>孤儿</th><th>占用</th></tr></thead>
+                  <tbody>
+                    <tr v-for="d in recycleHealth.drives" :key="d.drive">
+                      <td><b>{{ d.drive }}</b></td>
+                      <td>{{ formatCount(d.indexFiles) }}</td>
+                      <td>{{ formatCount(d.dataFiles) }}</td>
+                      <td :class="{ 'text-danger': d.orphanIndexes > 0 }">{{ formatCount(d.orphanIndexes) }}</td>
+                      <td class="muted">{{ formatSize(d.orphanBytes) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else-if="!recycleHealthLoading" class="no-matches">未发现回收站条目</div>
+              <div class="cleanup-footnote"><ShieldCheck :size="16" /><span>共 {{ formatCount(recycleHealth?.totalOrphans ?? 0) }} 个孤儿索引 · {{ formatSize(recycleHealth?.totalOrphanBytes ?? 0) }}。清理只删索引，不删数据文件。</span></div>
+            </section>
+          </template>
           <template v-else-if="toolsTab === 'processes'">
             <section class="panel">
               <div class="panel-heading"><div><span class="panel-kicker">实时进程</span><h2>进程管理</h2></div>
@@ -2834,7 +3326,7 @@ watch(page, (p) => {
                   </div>
                 </div>
               </div>
-              <p class="panel-footnote">CPU 为两次采样差值估算（约 0.9s 窗口），结束进程使用 taskkill /F，请勿结束系统关键进程。</p>
+              <p class="panel-footnote">CPU 为两次采样差值估算（约 0.9s 窗口），结束进程使用 taskkill /F，系统关键进程不可结束。</p>
             </section>
           </template>
         </div>
@@ -2852,7 +3344,7 @@ watch(page, (p) => {
         <section class="metrics" aria-label="磁盘容量">
           <div class="metric"><div class="metric-icon coral"><Gauge :size="19" /></div><div><span>磁盘使用率</span><strong>{{ usedPercent }}%</strong><small>{{ currentUsage ? `${formatSize(currentUsage.used)} 已使用` : '正在读取容量' }}</small></div></div>
           <div class="metric"><div class="metric-icon blue"><HardDrive :size="19" /></div><div><span>总容量</span><strong>{{ currentUsage ? formatSize(currentUsage.total) : '—' }}</strong><small>{{ selectedDrive }} 本地磁盘</small></div></div>
-          <div class="metric"><div class="metric-icon green"><Sparkles :size="19" /></div><div><span>建议安全清理</span><strong>{{ !result ? '—' : loadingCleanup ? '分析中' : formatSize(cleanup?.safeBytes ?? 0) }}</strong><small>{{ result ? '临时文件 + 开发可重建' : '完整扫描后分析' }}</small></div></div>
+          <div class="metric"><div class="metric-icon green"><Sparkles :size="19" /></div><div><span>安全清理</span><strong>{{ !result ? '—' : loadingCleanup ? '分析中' : formatSize(cleanup?.safeBytes ?? 0) }}</strong><small>{{ result ? '临时文件 + 开发可重建' : '完整扫描后分析' }}</small></div></div>
           <div class="metric"><div class="metric-icon amber"><FileText :size="19" /></div><div><span>已扫描文件</span><strong>{{ result ? formatCount(result.scannedFiles) : '—' }}</strong><small>{{ result ? `${formatCount(result.scannedDirs)} 个目录` : '完整扫描后显示' }}</small></div></div>
         </section>
 
@@ -2865,9 +3357,9 @@ watch(page, (p) => {
           <section v-else-if="cleanup" class="reclaim-band">
             <div class="reclaim-icon"><Sparkles :size="22" /></div>
             <div>
-              <span>{{ cleanup.safeBytes > 0 ? '发现可安全释放空间' : `${selectedDrive} 清理中心` }}</span>
+              <span>{{ cleanup.safeBytes > 0 ? '发现可清理空间' : `${selectedDrive} 清理中心` }}</span>
               <strong>{{ formatSize(cleanup.safeBytes) }}</strong>
-              <small>{{ cleanup.safeBytes > 0 ? '仅当前盘可清理项，移入回收站可还原' : '当前盘暂无命中项，可进入清理中心确认' }}</small>
+              <small>{{ cleanup.safeBytes > 0 ? '仅当前盘可清理项，默认移入回收站' : '当前盘暂无命中项，可进入清理中心确认' }}</small>
             </div>
             <button class="button primary" @click="page = 'cleanup'">{{ cleanup.safeBytes > 0 ? '查看清理项' : '打开清理中心' }} <ChevronRight :size="16" /></button>
           </section>
@@ -2892,7 +3384,7 @@ watch(page, (p) => {
 
           <section class="panel attribution-panel">
             <div class="panel-heading">
-              <div><span class="panel-kicker">空间归因</span><h2>空间花在哪</h2></div>
+              <div><span class="panel-kicker">空间归因</span><h2>占用分布</h2></div>
               <button class="text-button" @click="goAttribution">完整归因 <ChevronRight :size="15" /></button>
             </div>
             <div class="attr-region-bars">
@@ -2927,7 +3419,7 @@ watch(page, (p) => {
           <section class="panel insight-panel">
             <div class="panel-heading"><div><span class="panel-kicker">优先级建议</span><h2>下一步操作</h2></div></div>
             <div class="insight-grid">
-              <button @click="goCleanupFromOverview"><span class="insight-icon green"><Trash2 :size="18" /></span><div><b>清理低风险缓存</b><small>预计释放 {{ formatSize(cleanup?.safeBytes ?? 0) }}（含开发目录）</small></div><ChevronRight :size="16" /></button>
+              <button @click="goCleanupFromOverview"><span class="insight-icon green"><Trash2 :size="18" /></span><div><b>清理低风险缓存</b><small>可清理 {{ formatSize(cleanup?.safeBytes ?? 0) }}（含开发目录）</small></div><ChevronRight :size="16" /></button>
               <button @click="goLargeFilesReview"><span class="insight-icon amber"><FileSearch :size="18" /></span><div><b>复核大文件</b><small>{{ result.largeFiles.length }} 个超过 100 MB 的文件 · 可筛选回收</small></div><ChevronRight :size="16" /></button>
               <button @click="goAttribution"><span class="insight-icon blue"><BarChart3 :size="18" /></span><div><b>空间归因</b><small>区域 / 项目占用分布</small></div><ChevronRight :size="16" /></button>
               <button @click="page = 'files'; fileTab = 'types'"><span class="insight-icon neutral"><Library :size="18" /></span><div><b>按类型浏览</b><small>安装包 / 镜像 / 压缩包 / 视频等</small></div><ChevronRight :size="16" /></button>
@@ -2947,25 +3439,52 @@ watch(page, (p) => {
         <template v-if="!hasScanForDrive">
           <section class="empty-state">
             <div class="empty-visual"><Trash2 :size="42" /><span><Search :size="20" /></span></div>
-            <h2>请先完整扫描 {{ selectedDrive }}</h2>
-            <p>清理建议在整盘扫描完成后生成。换盘会恢复该盘上次扫描的清理结果；重扫才会刷新。</p>
+            <h2>扫描 {{ selectedDrive }} 后生成清理建议</h2>
+            <p>换盘恢复上次结果，重扫才刷新。</p>
             <button class="button primary" @click="page = 'overview'; startScan()"><Play :size="17" fill="currentColor" /> 开始完整扫描</button>
           </section>
         </template>
         <template v-else>
           <section class="cleanup-hero">
             <div><span class="panel-kicker">{{ selectedDrive }} 可回收空间</span><strong>{{ loadingCleanup ? '正在分析…' : formatSize(cleanup?.safeBytes ?? 0) }}</strong></div>
-            <div class="cleanup-breakdown"><div><span>可处理合计</span><b>{{ formatSize(cleanup?.safeBytes ?? 0) }}</b></div><div><span>开发</span><b>{{ formatSize(cleanup?.developerBytes ?? 0) }}</b></div><div><span>工具/AI</span><b>{{ formatSize(toolAiTotalBytes) }}</b></div><div><span>应用缓存</span><b>{{ formatSize(appCacheTotalBytes) }}</b></div><div><span>当前选择</span><b>{{ formatSize(selectedCleanupBytes) }}</b></div></div>
+            <div class="cleanup-breakdown"><div><span>可处理合计</span><b>{{ formatSize(cleanup?.safeBytes ?? 0) }}</b></div><div><span>开发</span><b>{{ formatSize(cleanup?.developerBytes ?? 0) }}</b></div><div><span>工具/AI</span><b>{{ formatSize(toolAiTotalBytes) }}</b></div><div><span>应用缓存</span><b>{{ formatSize(appCacheTotalBytes) }}</b></div><div><span>永久删除</span><b>{{ formatSize(selectedPermanentBytes) }}</b></div><div><span>移入回收站</span><b>{{ formatSize(selectedRecycleBytes) }}</b></div></div>
+          </section>
+
+          <section v-if="pendingCleanup" class="pending-bar">
+            <div class="pending-info"><span>{{ pendingCleanup.seconds }} 秒后执行</span><b>{{ pendingCleanup.permanent ? '永久删除' : '移入回收站' }}</b></div>
+            <div class="pending-actions">
+              <button class="button secondary" @click="cancelPendingCleanup">撤销</button>
+              <button class="button primary" @click="runPendingCleanupNow">立即执行</button>
+            </div>
+            <div class="pending-track"><i :style="{ width: (pendingCleanup.seconds / CLEANUP_DELAY_SECONDS * 100) + '%' }" /></div>
+          </section>
+
+          <!-- 删除进行中：必须放在页面主体，不能放进确认对话框——
+               点确认的第一步就是关闭对话框，进度条会跟着一起消失。 -->
+          <section v-if="!pendingCleanup && (cleaning || deleteProgress)" class="delete-bar">
+            <div class="delete-bar-head">
+              <LoaderCircle :size="15" class="spin" />
+              <span v-if="deleteProgress && deleteProgress.phase === 'prepare'">准备删除 · {{ formatCount(deleteProgress.doneItems) }} / {{ formatCount(deleteProgress.totalItems) }} 项</span>
+              <span v-else-if="deleteProgress">{{ deleteProgress.mode === 'permanent' ? '永久删除' : '移入回收站' }}<template v-if="deleteProgress.doneItems"> · {{ formatCount(deleteProgress.doneItems) }} 个文件</template></span>
+              <span v-else>准备删除</span>
+              <b>{{ deletePercentKnown ? deletePercent + '%' : '进行中' }}</b>
+              <button v-if="cleaning" type="button" class="button danger compact" :disabled="cancelling" @click="cancelCleanup">{{ cancelling ? '正在中止' : '中止' }}</button>
+            </div>
+            <div class="delete-bar-track" :class="{ unknown: !deletePercentKnown }"><i :style="deletePercentKnown ? { width: deletePercent + '%' } : undefined" /></div>
+            <div v-if="deleteProgress" class="delete-bar-foot">
+              <span v-if="deletePercentKnown">{{ formatSize(deleteProgress.doneBytes) }} / {{ formatSize(deleteProgress.totalBytes) }}</span>
+              <span v-if="deleteProgress.currentPath" :title="deleteProgress.currentPath">{{ deleteProgress.currentPath }}</span>
+            </div>
           </section>
 
           <section class="cleanup-list panel">
             <div class="cleanup-toolbar">
-<div><h2>清理建议</h2><p title="切换上方分类后，「选择本类可处理」只作用于当前分类">强确认项需手动勾选，不会被本类全选带上</p></div>
+<div><h2>清理建议</h2><p v-if="cleanupDetailsLoading">开发 / 工具 / 应用缓存统计中</p><p v-else title="切换分类后，「选择本类」只作用于当前分类">强确认项需单独勾选</p></div>
               <div class="cleanup-actions">
                 <button class="text-button" title="查看清理前自动生成的目录+大小快照，清空回收站后仍可对照" @click="openCleanupHistory">清理记录</button>
                 <button class="text-button" :disabled="!selectableInTab.length" @click="toggleAllSafe">{{ allTabSelectableSelected ? '取消本类选择' : '选择本类可清理项' }}</button>
-                <button class="button secondary" :disabled="!selectedCleanup.length || cleaning || previewingCleanup" @click="previewCleanup"><LoaderCircle v-if="previewingCleanup" :size="16" class="spin" /><Search v-else :size="16" /> 预览释放量</button>
-                <button class="button primary" :disabled="!selectedCleanup.length || cleaning" @click="modelStrongConfirm = false; modelConfirmPhrase = ''; confirmCleanup = true"><Trash2 :size="16" /> 移入回收站 · {{ formatSize(selectedCleanupBytes) }}</button>
+                <button class="button secondary" :disabled="!selectedCleanup.length || cleaning || previewingCleanup" @click="previewCleanup"><LoaderCircle v-if="previewingCleanup" :size="16" class="spin" /><Search v-else :size="16" /> 预览清理量</button>
+                <button class="button primary" :disabled="!selectedCleanup.length || cleaning" @click="modelStrongConfirm = false; modelConfirmPhrase = ''; permanentDelete = false; confirmCleanup = true"><Trash2 :size="16" /> {{ cleanupActionLabel }}</button>
               </div>
             </div>
 
@@ -3001,18 +3520,18 @@ watch(page, (p) => {
                 </div>
               </div>
               <div v-if="cleanupTab === 'all' || cleanupTab === 'developer'" v-show="developerItems.length && (cleanupTab === 'developer' || cleanupTab === 'all')" class="cleanup-group">
-                <div class="cleanup-group-title"><b>开发可重建</b><small>node_modules / target / 缓存 · 需手动勾选</small></div>
+                <div class="cleanup-group-title"><b>开发可重建</b><small>node_modules / target / 缓存 · 单独勾选</small></div>
                 <div class="cleanup-rows">
                   <div v-for="item in developerItems" :key="item.id" class="cleanup-row dev-row" :class="{ highlight: highlightCleanupPath && samePath(item.path, highlightCleanupPath) }">
                     <button class="check-button" :class="{ checked: selectedCleanup.includes(item.id) }" :disabled="item.size === 0" :aria-label="`选择${item.name}`" @click="toggleCleanup(item.id)"><Check v-if="selectedCleanup.includes(item.id)" :size="14" /></button>
-                    <div class="cleanup-copy"><div><b>{{ item.name }}</b><span class="risk-badge developer">开发可重建</span></div><p>{{ item.description }}</p><small :title="item.path">{{ item.path }}</small></div>
+                    <div class="cleanup-copy"><div><b>{{ item.name }}</b><span class="risk-badge developer">开发可重建</span></div><p>{{ item.description }}</p><details v-if="item.evidence?.length" class="rebuild-evidence"><summary>判定依据 · {{ item.evidence.length }} 项</summary><ul><li v-for="(line, index) in item.evidence" :key="index">{{ line }}</li></ul><p v-if="item.rebuildCommand" class="rebuild-command">重建：<code>{{ item.rebuildCommand }}</code></p></details><small :title="item.path">{{ item.path }}</small></div>
                     <div class="cleanup-size"><b>{{ item.size ? formatSize(item.size) : '—' }}</b><span>{{ item.fileCount ? `${formatCount(item.fileCount)} 个文件` : '暂无可清理项' }}</span></div>
                     <button class="button secondary compact" @click="openPath(item.path)"><FolderOpen :size="15" /> 查看</button>
                   </div>
                 </div>
               </div>
               <div v-if="cleanupTab === 'all' || cleanupTab === 'toolai'" v-show="toolAiItems.length && (cleanupTab === 'toolai' || cleanupTab === 'all')" class="cleanup-group">
-                <div class="cleanup-group-title"><b>工具/AI 缓存</b><small>包缓存/编辑器缓存默认可清 · 模型需强确认</small></div>
+                <div class="cleanup-group-title"><b>工具/AI 缓存</b><small>包缓存/编辑器缓存可清 · 模型强确认</small></div>
                 <div class="cleanup-rows">
                   <div v-for="item in toolAiNormalItems" :key="item.id" class="cleanup-row toolai-row toolai-cleanable" :class="{ highlight: highlightCleanupPath && samePath(item.path, highlightCleanupPath) }">
                     <button class="check-button" :class="{ checked: selectedCleanup.includes(item.id) }" :disabled="item.size === 0" :aria-label="`选择${item.name}`" @click="toggleCleanup(item.id)"><Check v-if="selectedCleanup.includes(item.id)" :size="14" /></button>
@@ -3043,7 +3562,7 @@ watch(page, (p) => {
                 </div>
               </div>
               <div v-if="cleanupTab === 'all' || cleanupTab === 'app'" v-show="appCacheItems.length && (cleanupTab === 'app' || cleanupTab === 'all')" class="cleanup-group">
-                <div class="cleanup-group-title"><b>应用缓存</b><small>通讯 / 视频 / 会议 / 办公桌面端 · 有客户端才显示 · 需强确认</small></div>
+                <div class="cleanup-group-title"><b>应用缓存</b><small>通讯 / 视频 / 会议 / 办公桌面端 · 强确认</small></div>
                 <div class="cleanup-rows">
                   <div v-for="item in appCacheItems" :key="item.id" class="cleanup-row app-row" :class="{ highlight: highlightCleanupPath && samePath(item.path, highlightCleanupPath) }">
                     <button class="check-button" :class="{ checked: selectedCleanup.includes(item.id) }" :disabled="item.size === 0" :aria-label="`选择${item.name}`" @click="toggleCleanup(item.id)"><Check v-if="selectedCleanup.includes(item.id)" :size="14" /></button>
@@ -3061,7 +3580,7 @@ watch(page, (p) => {
                 </div>
               </div>
               <div v-if="cleanupTab === 'all' || cleanupTab === 'review'" v-show="reviewItems.length && (cleanupTab === 'review' || cleanupTab === 'all')" class="cleanup-group">
-                <div class="cleanup-group-title"><b>需复核</b><small>不提供一键删除，请打开确认</small></div>
+                <div class="cleanup-group-title"><b>需复核</b><small>不提供一键删除</small></div>
                 <div class="cleanup-rows">
                   <div v-for="item in reviewItems" :key="item.id" class="cleanup-row">
                     <span class="action-symbol review"><AlertTriangle :size="17" /></span>
@@ -3083,7 +3602,7 @@ watch(page, (p) => {
                 </div>
               </div>
             </div>
-            <div class="cleanup-footnote"><ShieldCheck :size="16" /><span>按盘缓存上次扫描结果；重扫刷新。可先点「预览释放量」不删除。一律移入回收站。</span></div>
+            <div class="cleanup-footnote"><ShieldCheck :size="16" /><span>按盘缓存上次扫描结果；重扫刷新。可先点「预览清理量」不删除。</span><button class="text-button" @click="openReceipts">删除凭证</button></div>
           </section>
         </template>
       </template>
@@ -3118,7 +3637,7 @@ watch(page, (p) => {
               </div>
               <div v-if="!folderAnalysis.children.length" class="no-matches">此文件夹没有可读取的子项</div>
             </div>
-            <div class="cleanup-footnote folder-note"><Info :size="16" /><span>可重建 = 邻居验证通过。node_modules/target 等可进清理中心；build/dist/out 仅提示。点「清理」跳转清理中心（需先完整扫描当前盘）。</span></div>
+            <div class="cleanup-footnote folder-note"><Info :size="16" /><span>可重建 = 邻居验证通过。node_modules/target 等可进清理中心；build/dist/out 点「清理」跳转清理中心。</span></div>
           </section>
         </template>
 
@@ -3181,7 +3700,7 @@ watch(page, (p) => {
           <div v-if="fileTab === 'directories'" class="table-wrap"><table><thead><tr><th class="rank">#</th><th>目录</th><th>大小</th><th>已用占比</th><th>文件 / 子目录</th><th class="open-col">操作</th></tr></thead><tbody><tr v-for="(item, index) in filteredDirectories" :key="item.path" @dblclick="analyzeFolder(item.path)"><td class="rank">{{ index + 1 }}</td><td><div class="path-cell"><FolderOpen :size="18" /><div><b>{{ item.name }}</b><span :title="item.path">{{ item.path }}</span></div></div></td><td><strong>{{ formatSize(item.size) }}</strong></td><td><div class="share"><span>{{ currentUsage?.used ? (item.size / currentUsage.used * 100).toFixed(1) : '0.0' }}%</span><i><em :class="{ warm: currentUsage?.used && item.size / currentUsage.used > .05, hot: currentUsage?.used && item.size / currentUsage.used > .1 }" :style="{ width: `${item.size / maxDirectorySize * 100}%` }" /></i></div></td><td class="muted">{{ formatCount(item.fileCount) }} / {{ formatCount(item.dirCount) }}</td><td><div class="table-actions"><button class="icon-button" title="分析此文件夹" @click="analyzeFolder(item.path)"><FolderSearch :size="16" /></button><button class="icon-button" title="在资源管理器中打开" @click="openPath(item.path)"><ExternalLink :size="16" /></button></div></td></tr></tbody></table><div v-if="!filteredDirectories.length" class="no-matches">没有匹配的目录</div></div>
           <div v-else-if="fileTab === 'files'" class="table-wrap"><table><thead><tr><th class="check-col"></th><th class="rank">#</th><th>文件</th><th>大小</th><th>修改</th><th>位置</th><th class="open-col"></th></tr></thead><tbody><tr v-for="(item, index) in filteredFiles" :key="item.path" :class="{ selected: selectedFilePaths.includes(item.path) }" @dblclick="openPath(item.path, true)"><td><button type="button" class="check-button" :class="{ checked: selectedFilePaths.includes(item.path) }" @click.stop="toggleFileSelection(item.path)"><Check v-if="selectedFilePaths.includes(item.path)" :size="13" /></button></td><td class="rank">{{ index + 1 }}</td><td><div class="path-cell file"><FileText :size="18" /><div><b>{{ item.name }}</b></div></div></td><td><strong>{{ formatSize(item.size) }}</strong></td><td class="muted">{{ item.modifiedDays == null ? '—' : `${item.modifiedDays} 天` }}</td><td class="muted path-text" :title="item.path">{{ item.path }}</td><td><button class="icon-button" title="在资源管理器中定位" @click.stop="openPath(item.path, true)"><ExternalLink :size="16" /></button></td></tr></tbody></table><div v-if="!filteredFiles.length" class="no-matches">没有符合筛选条件的大文件</div></div>
         </section>
-        <section v-else class="empty-state"><div class="empty-visual"><FolderSearch :size="42" /></div><h2>选择一个文件夹开始分析</h2><p>无需等待整盘扫描，可以直接查看指定目录内每个子项的真实占用。</p><div class="empty-actions"><button class="button primary" @click="chooseFolder"><FolderOpen :size="17" /> 选择文件夹</button><button class="button secondary" @click="page = 'overview'; startScan()"><Play :size="17" fill="currentColor" /> 扫描整个磁盘</button></div></section>
+        <section v-else class="empty-state"><div class="empty-visual"><FolderSearch :size="42" /></div><h2>选择一个文件夹开始分析</h2><p>查看指定目录内各子项的真实占用。</p><div class="empty-actions"><button class="button primary" @click="chooseFolder"><FolderOpen :size="17" /> 选择文件夹</button><button class="button secondary" @click="page = 'overview'; startScan()"><Play :size="17" fill="currentColor" /> 扫描整个磁盘</button></div></section>
         </template>
       </template>
 
@@ -3198,14 +3717,14 @@ watch(page, (p) => {
         <template v-if="analysisTab === 'actions'">
           <template v-if="result">
             <section class="panel action-checklist">
-              <div class="panel-heading"><div><span class="panel-kicker">优先处理</span><h2>行动清单</h2></div><small>按收益与风险排序的建议入口</small></div>
+              <div class="panel-heading"><div><span class="panel-kicker">优先处理</span><h2>行动清单</h2></div><small>按收益与风险排序</small></div>
               <div class="action-list">
                 <button v-for="item in actionChecklist" :key="item.id" type="button" class="action-item" :class="item.priority" @click="item.action()">
                   <span class="action-priority">{{ item.priority === 'high' ? '高' : item.priority === 'medium' ? '中' : '低' }}</span>
                   <div><b>{{ item.title }}</b><small>{{ item.detail }}</small></div>
                   <ChevronRight :size="16" />
                 </button>
-                <div v-if="!actionChecklist.length" class="no-matches">暂无特别建议，可先检测重复文件或打开清理中心</div>
+                <div v-if="!actionChecklist.length" class="no-matches">暂无建议</div>
               </div>
             </section>
           </template>
@@ -3233,7 +3752,7 @@ watch(page, (p) => {
         <template v-else-if="analysisTab === 'attribution'">
           <template v-if="result">
             <section class="section-head analysis-toolbar">
-              <div><span class="panel-kicker">{{ selectedDrive }} 归因</span><h2>空间花在哪</h2><p>基于目录 TOP 与大文件路径的启发式聚类（非精确磁盘会计），用于决策「先处理哪一块」。</p></div>
+              <div><span class="panel-kicker">{{ selectedDrive }} 归因</span><h2>占用分布</h2><p>按路径聚类，非精确磁盘会计</p></div>
               <div class="chip-row">
                 <button type="button" class="chip-btn" :class="{ active: attributionFocus === 'regions' }" @click="attributionFocus = 'regions'">按区域</button>
                 <button type="button" class="chip-btn" :class="{ active: attributionFocus === 'projects' }" @click="attributionFocus = 'projects'">按项目</button>
@@ -3280,14 +3799,14 @@ watch(page, (p) => {
                 <div v-if="!projectAttribution.length" class="no-matches">未从当前目录 TOP 识别出明显项目簇。可在「文件审查」中选项目文件夹下钻。</div>
               </div>
             </section>
-            <div class="cleanup-footnote"><Info :size="16" /><span>归因是启发式视图，不等于精确分区占用。处理前请在文件审查或清理中心确认。</span></div>
+            <div class="cleanup-footnote"><Info :size="16" /><span>按目录归因，非精确分区占用。</span></div>
           </template>
           <section v-else class="empty-state analysis-empty"><div class="empty-visual"><BarChart3 :size="40" /></div><h2>扫描后生成空间归因</h2><p>完整扫描后，可从目录 TOP 与大文件路径归纳区域与项目占用。</p><button class="button primary" @click="page = 'overview'; startScan()"><Play :size="17" /> 开始完整扫描</button></section>
         </template>
 
         <template v-else-if="analysisTab === 'duplicates'">
             <section class="section-head analysis-toolbar">
-              <div><span class="panel-kicker">检测范围</span><h2>{{ duplicateReport?.scope ?? `${selectedDrive}\\` }}</h2><p>先按大小预筛，再 SHA-256 校验。可选中重复副本移入回收站（每组建议保留 1 个）。</p></div>
+              <div><span class="panel-kicker">检测范围</span><h2>{{ duplicateReport?.scope ?? `${selectedDrive}\\` }}</h2><p>SHA-256 校验；勾选副本移入回收站，每组保留 1 个</p></div>
               <div class="duplicate-controls"><div class="chip-row" aria-label="最小文件大小"><button v-for="size in [1, 10, 100]" :key="size" type="button" class="chip-btn" :class="{ active: duplicateMinSize === size * 1024 * 1024 }" @click="duplicateMinSize = size * 1024 * 1024">{{ size }} MB</button></div><button class="button secondary" :disabled="duplicateScanning" @click="chooseDuplicateFolder"><FolderSearch :size="16" /> 选择文件夹</button><button class="button primary" :disabled="duplicateScanning" @click="scanDuplicates()"><Fingerprint :size="16" /> 检测 {{ selectedDrive }}</button></div>
             </section>
           <template v-if="duplicateReport">
@@ -3298,7 +3817,8 @@ watch(page, (p) => {
               <div class="duplicate-results-head">
                 <div><span class="panel-kicker">内容完全一致</span><h2>重复文件组</h2></div>
                 <div class="file-bulk-actions">
-                  <button type="button" class="text-button" :disabled="!duplicateReport.groups.length" @click="selectDuplicateCopies">选择全部副本</button>
+                  <div class="keep-strategy"><button v-for="s in keepStrategies" :key="s.id" type="button" class="keep-chip" :class="{ active: keepStrategy === s.id }" @click="keepStrategy = s.id; applyKeepStrategy()">{{ s.label }}</button></div>
+                  <button type="button" class="text-button" :disabled="!duplicateReport.groups.length" @click="selectDuplicateCopies">按策略选择</button>
                   <button type="button" class="text-button" :disabled="!selectedDuplicatePaths.length" @click="clearDuplicateSelection">清空选择</button>
                   <button type="button" class="button secondary compact" :disabled="!selectedDuplicatePaths.length" @click="previewRecycleFiles('duplicates')"><Search :size="14" /> 预览</button>
                   <button type="button" class="button primary compact" :disabled="!selectedDuplicatePaths.length || recyclingFiles" @click="requestRecycleFiles('duplicates')"><Recycle :size="14" /> 回收站 · {{ selectedDuplicateCount }}</button>
@@ -3315,13 +3835,14 @@ watch(page, (p) => {
                     <strong>可释放 {{ formatSize(group.wastedBytes) }}</strong>
                   </div>
                   <div class="duplicate-paths">
-                    <div v-for="(file, fileIndex) in group.files" :key="file" class="duplicate-path-row" :class="{ selected: selectedDuplicatePaths.includes(file), keep: fileIndex === 0 }">
-                      <button type="button" class="check-button" :class="{ checked: selectedDuplicatePaths.includes(file) }" @click="toggleDuplicatePath(file)"><Check v-if="selectedDuplicatePaths.includes(file)" :size="13" /></button>
+                    <div v-for="file in group.files" :key="file.path" class="duplicate-path-row" :class="{ selected: selectedDuplicatePaths.includes(file.path), keep: !selectedDuplicatePaths.includes(file.path) }">
+                      <button type="button" class="check-button" :class="{ checked: selectedDuplicatePaths.includes(file.path) }" @click="toggleDuplicatePath(file.path)"><Check v-if="selectedDuplicatePaths.includes(file.path)" :size="13" /></button>
                       <FileText :size="15" class="dup-file-icon" />
-                      <span class="dup-path" :title="file">{{ file }}</span>
-                      <em v-if="fileIndex === 0" class="keep-tag">建议保留</em>
+                      <span class="dup-path" :title="file.path">{{ file.path }}</span>
+                      <em class="dup-meta">{{ file.drive }}<template v-if="file.modifiedDays !== null"> · {{ formatCount(file.modifiedDays) }} 天前</template></em>
+                      <em v-if="!selectedDuplicatePaths.includes(file.path)" class="keep-tag">保留</em>
                       <span v-else class="keep-tag-space" />
-                      <button type="button" class="icon-button" title="在资源管理器中定位" @click="openPath(file, true)"><ExternalLink :size="15" /></button>
+                      <button type="button" class="icon-button" title="在资源管理器中定位" @click="openPath(file.path, true)"><ExternalLink :size="15" /></button>
                     </div>
                   </div>
                   <div class="duplicate-group-foot">
@@ -3331,10 +3852,10 @@ watch(page, (p) => {
                 </article>
                 <div v-if="!duplicateReport.groups.length" class="no-matches">当前范围没有发现符合条件的重复文件</div>
               </div>
-              <div class="cleanup-footnote"><ShieldCheck :size="16" /><span>默认可「选择全部副本」（每组去掉第一个）。移入回收站可还原；请确认无唯一备份或应用引用。</span></div>
+              <div class="cleanup-footnote"><ShieldCheck :size="16" /><span>每盘至少保留 1 个副本；勾选项移入回收站。</span></div>
             </section>
           </template>
-          <section v-else-if="!duplicateScanning" class="empty-state analysis-empty"><div class="empty-visual"><Fingerprint :size="40" /></div><h2>查找内容完全相同的文件</h2><p>建议先用 100 MB 检测整盘，再对可疑文件夹使用 10 MB 或 1 MB。</p><button class="button primary" @click="scanDuplicates()"><Fingerprint :size="17" /> 检测当前磁盘</button></section>
+          <section v-else-if="!duplicateScanning" class="empty-state analysis-empty"><div class="empty-visual"><Fingerprint :size="40" /></div><h2>查找内容完全相同的文件</h2><p>按大小阈值检测当前磁盘，或指定文件夹。</p><button class="button primary" @click="scanDuplicates()"><Fingerprint :size="17" /> 检测当前磁盘</button></section>
         </template>
 
         <template v-else-if="analysisTab === 'history'">
@@ -3393,9 +3914,9 @@ watch(page, (p) => {
                 <button class="button secondary compact" @click="goLargeFilesReview"><FileSearch :size="14" /> 先看大文件</button>
               </div>
             </section>
-            <div class="cleanup-footnote"><Info :size="16" /><span>每次完整扫描后自动保存快照；至少 2 次才有 Diff。每盘最多 {{ snapshotLimit }} 条，仅本机。</span></div>
+            <div class="cleanup-footnote"><Info :size="16" /><span>每次完整扫描后自动保存，每盘最多 {{ snapshotLimit }} 条。</span></div>
           </section>
-          <section v-else-if="!snapshotsLoading" class="empty-state analysis-empty"><div class="empty-visual"><History :size="40" /></div><h2>还没有 {{ selectedDrive }} 的历史快照</h2><p>完成一次整盘扫描后会自动记录；至少两次扫描才能看到空间变化。</p><button class="button primary" @click="page = 'overview'; startScan()"><Play :size="17" /> 开始完整扫描</button></section>
+          <section v-else-if="!snapshotsLoading" class="empty-state analysis-empty"><div class="empty-visual"><History :size="40" /></div><h2>还没有 {{ selectedDrive }} 的历史快照</h2><p>整盘扫描后自动记录，两次以上可对比变化。</p><button class="button primary" @click="page = 'overview'; startScan()"><Play :size="17" /> 开始完整扫描</button></section>
           <div v-else class="loading-state"><LoaderCircle :size="24" class="spin" /> 正在读取本地快照</div>
         </template>
 
@@ -3480,7 +4001,7 @@ watch(page, (p) => {
               <input type="range" min="0" max="100" step="1" :value="borderStrength" @input="applyBorderStrength(Number(($event.target as HTMLInputElement).value))" />
               <span>清</span>
             </label>
-            <small class="glass-slider-tip">建议与通透度搭配：更透时边框略淡，更实时可稍清晰。本机自动保存。</small>
+            <small class="glass-slider-tip">本机自动保存</small>
           </section>
           <section class="setting-section"><div class="setting-title"><div><b>字体大小</b><small>调整导航、表格和辅助说明文字</small></div></div><div class="chip-row"><button v-for="item in [{ id: 'small', label: '小' }, { id: 'standard', label: '标准' }, { id: 'large', label: '大' }]" :key="item.id" type="button" class="chip-btn" :class="{ active: fontScale === item.id }" @click="applyFontScale(item.id as FontScale)">{{ item.label }}</button></div></section>
           <section class="setting-section"><div class="setting-title"><div><b>图标大小</b><small>保持布局稳定，只调整图标视觉尺寸</small></div><span class="icon-size-preview"><HardDrive :size="18" /></span></div><div class="chip-row"><button v-for="item in [{ id: 'compact', label: '紧凑' }, { id: 'standard', label: '标准' }, { id: 'large', label: '大' }]" :key="item.id" type="button" class="chip-btn" :class="{ active: iconScale === item.id }" @click="applyIconScale(item.id as IconScale)">{{ item.label }}</button></div></section>
@@ -3499,7 +4020,7 @@ watch(page, (p) => {
 
         <div v-else-if="settingsTab === 'system'" class="settings-content">
           <section class="setting-section"><div class="setting-title"><div><b>报告保存位置</b><small>HTML 报告和诊断信息默认写入此目录</small></div><button class="button secondary compact" @click="chooseReportDirectory"><FolderOpen :size="15" /> 选择</button></div><div class="setting-path"><span :title="reportDirectory">{{ reportDirectory || '桌面（系统默认）' }}</span><button v-if="reportDirectory" title="恢复默认位置" @click="reportDirectory = ''"><X :size="15" /></button></div></section>
-          <section class="setting-section"><div class="setting-title"><div><b>回收站</b><small>删除的文件一律进 Windows 系统回收站（资源管理器可见、可右键还原），应用内只保留清理记录</small></div><Recycle :size="19" /></div><div class="chip-row"><button type="button" class="chip-btn" :class="{ active: recyclePolicy === 'confirm' }" @click="recyclePolicy = 'confirm'">每次确认</button><button type="button" class="chip-btn" :class="{ active: recyclePolicy === 'direct' }" @click="recyclePolicy = 'direct'">直接移入回收站</button></div><div class="setting-action-row recycle-settings-row"><span class="recycle-bin-usage"><Recycle :size="15" /> 系统回收站占用 <b>{{ systemRecycleBytes ? formatSize(systemRecycleBytes) : '—' }}</b></span><button class="button secondary compact" @click="openSystemRecycleBin"><FolderOpen :size="15" /> 打开系统回收站</button><button class="button danger compact" :class="{ confirm: confirmEmptySystemBin }" @click="emptySystemRecycleBin"><LoaderCircle v-if="recycleBusy === 'empty'" :size="15" class="spin" /><Trash2 v-else :size="15" /> {{ confirmEmptySystemBin ? '再次点击确认清空' : '清空系统回收站' }}</button><button class="text-button" @click="openRecycleBin">清理记录</button></div></section>
+          <section class="setting-section"><div class="setting-title"><div><b>回收站</b><small>文件审查与媒体的删除方式；清理中心在确认框选择。占用 <b class="recycle-usage">{{ systemRecycleBytes ? formatSize(systemRecycleBytes) : '—' }}</b></small></div><Recycle :size="19" /></div><div class="chip-row"><button type="button" class="chip-btn" :class="{ active: recyclePolicy === 'confirm' }" @click="recyclePolicy = 'confirm'">每次询问</button><button type="button" class="chip-btn" :class="{ active: recyclePolicy === 'direct' }" @click="recyclePolicy = 'direct'">直接移入回收站</button></div><div class="recycle-settings-row"><div class="recycle-settings-actions"><button class="button secondary compact" @click="openSystemRecycleBin"><FolderOpen :size="15" /> 打开</button><button class="button danger compact" :class="{ confirm: confirmEmptySystemBin }" @click="emptySystemRecycleBin"><LoaderCircle v-if="recycleBusy === 'empty'" :size="15" class="spin" /><Trash2 v-else :size="15" /> {{ confirmEmptySystemBin ? '确认清空' : '清空' }}</button><button class="button secondary compact" @click="openRecycleBin"><History :size="15" /> 清理记录</button></div></div></section><section class="setting-section"><div class="setting-title"><div><b>删除线程</b><small>永久删除的工作线程；回收站固定单线程</small></div><span>{{ deleteWorkers === 0 ? '自动' : deleteWorkers + ' 线程' }}</span></div><div class="chip-row"><button v-for="opt in [{ v: 0, label: '自动' }, { v: 1, label: '1' }, { v: 2, label: '2' }, { v: 4, label: '4' }, { v: 6, label: '6' }, { v: 8, label: '8' }]" :key="opt.v" type="button" class="chip-btn" :class="{ active: deleteWorkers === opt.v }" @click="deleteWorkers = opt.v">{{ opt.label }}</button></div></section>
           <section class="setting-section"><div class="setting-title"><div><b>启动时检查更新</b><small>通过 GitHub Releases 检查公开发布版本</small></div><button class="toggle-switch" role="switch" :aria-checked="autoCheckUpdates" :class="{ active: autoCheckUpdates }" @click="autoCheckUpdates = !autoCheckUpdates"><i /></button></div><div class="setting-action-row"><span :class="{ success: updateStatus && !updateStatus.available, update: updateStatus?.available }">{{ updateStatus?.message || '尚未检查更新' }}</span><button class="button secondary compact" :disabled="settingsBusy === 'update'" @click="checkUpdates()"><LoaderCircle v-if="settingsBusy === 'update'" :size="15" class="spin" /><RefreshCw v-else :size="15" /> 立即检查</button></div></section>
           <section class="setting-section system-actions"><div><div><b>诊断信息</b><small>导出版本、平台、设置和快照状态，不包含文件内容</small></div><button class="button secondary compact" :disabled="settingsBusy === 'diagnostics'" @click="exportDiagnostics"><LoaderCircle v-if="settingsBusy === 'diagnostics'" :size="15" class="spin" /><Download v-else :size="15" /> 导出诊断</button></div><div><div><b>本地扫描历史</b><small>清除全部磁盘空间快照，不会删除文件</small></div><button class="button danger compact" @click="confirmClearHistory = true"><Trash2 :size="15" /> 清除历史</button></div></section>
         </div>
@@ -3536,7 +4057,7 @@ watch(page, (p) => {
           <div class="about-product"><span class="about-mark"><HardDrive :size="28" /></span><div><h3>磁盘空间分析器</h3><p>Windows 本地空间诊断、媒体管理与安全清理工具</p><b>版本 {{ APP_VERSION }}</b></div></div>
           <section class="about-section"><h4>系统架构</h4><dl><div><dt>桌面框架</dt><dd>Tauri 2</dd></div><div><dt>用户界面</dt><dd>Vue 3 + TypeScript</dd></div><div><dt>扫描引擎</dt><dd>Rust</dd></div><div><dt>运行平台</dt><dd>Windows 10 / 11 · 64 位</dd></div></dl></section>
           <section class="about-section"><h4>作者信息</h4><dl><div><dt>项目作者 / GitHub</dt><dd>songmeng@hotmail.com</dd></div><div><dt>软件许可</dt><dd>MIT License</dd></div></dl></section>
-          <section class="about-safety"><ShieldCheck :size="20" /><div><b>本地优先，删除可恢复</b><p>扫描、哈希、缩略图和历史快照均在本机处理。媒体与清理中心统一移入应用回收桶，可在清理中心一键还原；开发缓存需邻居验证后才可勾选。</p></div></section>
+          <section class="about-safety"><ShieldCheck :size="20" /><div><b>本地优先，删除可恢复</b><p>扫描、哈希、缩略图与快照均在本机处理。</p></div></section>
         </div>
       </aside>
     </div>
@@ -3552,6 +4073,37 @@ watch(page, (p) => {
     </div>
 
     
+    <div v-if="showReceipts" class="modal-backdrop" @click.self="showReceipts = false">
+      <section class="confirm-dialog receipt-dialog" role="dialog" aria-modal="true" aria-label="删除凭证">
+        <button class="dialog-close" aria-label="关闭" @click="showReceipts = false"><X :size="18" /></button>
+        <span class="dialog-icon history"><History :size="24" /></span>
+        <h2>删除凭证</h2>
+        <p>{{ formatCount(receipts.length) }} 条 · 保留最近 200 次</p>
+        <div class="receipt-actions"><button class="text-button" :disabled="!receipts.length" @click="copyReceipts">复制全部</button></div>
+        <div class="receipt-list">
+          <div v-for="r in receipts" :key="r.id" class="receipt-row">
+            <button type="button" class="receipt-head" @click="toggleReceipt(r.id)">
+              <span class="receipt-time">{{ new Date(r.createdAt).toLocaleString('zh-CN') }}</span>
+              <span class="receipt-drive">{{ r.drive }}</span>
+              <span v-if="r.status === 'pending'" class="disposition-tag pending">未完成</span>
+              <span v-if="r.permanentFiles" class="receipt-perm">永久 {{ formatSize(r.permanentBytes) }} · {{ formatCount(r.permanentFiles) }} 项</span>
+              <span v-if="r.recycleFiles" class="receipt-recy">回收站 {{ formatSize(r.recycleBytes) }} · {{ formatCount(r.recycleFiles) }} 项</span>
+              <span v-if="r.status === 'pending'" class="receipt-pending-note">计划 {{ formatCount(r.itemCount) }} 项</span>
+            </button>
+            <div v-if="expandedReceipt === r.id" class="receipt-items">
+              <div v-for="(item, index) in r.items" :key="index" class="receipt-item">
+                <em class="disposition-tag" :class="item.disposition">{{ item.disposition === 'permanent' ? '永久' : '回收站' }}</em>
+                <span :title="item.path">{{ item.path }}</span>
+                <b>{{ formatSize(item.size) }}</b>
+              </div>
+              <div v-if="r.truncated" class="no-matches">条目过多，仅记录前 {{ formatCount(r.items.length) }} 条（共 {{ formatCount(r.itemCount) }} 项）</div>
+            </div>
+          </div>
+          <div v-if="!receiptsLoading && !receipts.length" class="no-matches">暂无删除凭证</div>
+        </div>
+      </section>
+    </div>
+
     <div v-if="showMessageLog" class="modal-backdrop" @click.self="showMessageLog = false; selectedActivity = null">
       <section class="confirm-dialog message-log-dialog" role="dialog" aria-modal="true" :aria-label="selectedActivity ? '通知详情' : '活动日志'">
         <button class="dialog-close" aria-label="关闭" @click="showMessageLog = false; selectedActivity = null"><X :size="18" /></button>
@@ -3626,26 +4178,36 @@ watch(page, (p) => {
       </section>
     </div>
 
-    <div v-if="confirmCleanup" class="modal-backdrop" @click.self="confirmCleanup = false">
+    <div v-if="confirmCleanup" class="modal-backdrop">
       <section class="confirm-dialog" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
         <button class="dialog-close" aria-label="关闭" @click="confirmCleanup = false"><X :size="18" /></button>
         <span class="dialog-icon"><Trash2 :size="24" /></span>
-        <h2 id="confirm-title">确认移入回收站 {{ formatSize(selectedCleanupBytes) }}？</h2>
-        <p>磁盘 <b>{{ selectedDrive }}</b> · 共 {{ selectedCleanupItems.length }} 项 · 约 {{ formatSize(selectedCleanupBytes) }}。一律进 Windows 系统回收站（可还原），非永久删除。热目录/占用文件会自动跳过。</p>
-        <div class="confirm-items"><div v-for="item in selectedCleanupItems" :key="item.id"><Check :size="14" /><span>{{ item.name }}{{ item.category === 'developer' ? ' · 开发' : item.category === 'app' ? ' · 应用缓存' : item.requiresStrongConfirm ? ' · 模型/强确认' : item.category === 'toolai' ? ' · 工具/AI' : '' }}</span><b>{{ formatSize(item.size) }}</b></div></div>
-        <div v-if="selectedHasModelItems" class="model-strong-box">
+        <h2 id="confirm-title">确认清理 {{ formatSize(selectedCleanupBytes) }}？</h2>
+        <p>磁盘 <b>{{ selectedDrive }}</b> · 共 {{ selectedCleanupItems.length }} 项<span v-if="selectedPermanentBytes > 0"> · 永久删除 <b>{{ formatSize(selectedPermanentBytes) }}</b>（不可恢复）</span><span v-if="selectedRecycleBytes > 0"> · 移入回收站 <b>{{ formatSize(selectedRecycleBytes) }}</b>（可还原）</span>。热目录/占用文件会自动跳过。</p>
+        <div class="confirm-items"><div v-for="item in selectedCleanupItems" :key="item.id"><Check :size="14" /><span>{{ item.name }}{{ item.category === 'developer' ? ' · 开发' : item.category === 'app' ? ' · 应用缓存' : item.requiresStrongConfirm ? ' · 模型/强确认' : item.category === 'toolai' ? ' · 工具/AI' : '' }}</span><em class="disposition-tag" :class="permanentDelete ? 'permanent' : 'recycle'">{{ permanentDelete ? '永久' : '回收站' }}</em><b>{{ formatSize(item.size) }}</b></div></div>
+        <div class="delete-mode">
+          <label class="mode-option" :class="{ active: !permanentDelete }">
+            <input type="radio" :value="false" v-model="permanentDelete" />
+            <span><b>移入回收站</b><small>可还原，不释放空间</small></span>
+          </label>
+          <label class="mode-option" :class="{ active: permanentDelete }">
+            <input type="radio" :value="true" v-model="permanentDelete" />
+            <span><b>永久删除</b><small>不可恢复，立即释放空间</small></span>
+          </label>
+        </div>
+        <div v-if="strongConfirmRequired" class="model-strong-box">
           <div class="model-strong-head">
-            <b>含需强确认项约 {{ formatSize(selectedModelBytes) }}</b>
-            <span>模型/应用缓存 · 删除后可能难恢复</span>
+            <b>需强确认 · {{ strongConfirmSummary }}</b>
+            <span>永久删除不可恢复</span>
           </div>
           <label class="model-strong-check">
             <input type="checkbox" v-model="modelStrongConfirm" />
-            <span>我了解风险：删除后需重新下载或可能丢失本地缓存</span>
+            <span>我了解风险，确认执行上述操作</span>
           </label>
           <div class="model-strong-input">
             <div class="model-strong-input-label">
               <span>输入确认词以继续</span>
-              <em>确认删除模型缓存</em>
+              <em>{{ confirmPhraseRequired }}</em>
             </div>
             <input
               type="text"
@@ -3653,12 +4215,12 @@ watch(page, (p) => {
               placeholder="在此输入确认词"
               autocomplete="off"
               spellcheck="false"
-              :class="{ ok: modelConfirmPhrase.trim() === '确认删除模型缓存', bad: modelConfirmPhrase.length > 0 && modelConfirmPhrase.trim() !== '确认删除模型缓存' }"
+              :class="{ ok: modelConfirmPhrase.trim() === confirmPhraseRequired, bad: modelConfirmPhrase.length > 0 && modelConfirmPhrase.trim() !== confirmPhraseRequired }"
             />
           </div>
         </div>
-        <div v-if="cleanupProgress" class="cleanup-progress"><div class="cleanup-progress-info"><LoaderCircle :size="14" class="spin" /><span>{{ cleanupProgress.message }}</span><b>{{ cleanupProgress.percent }}%</b></div><div class="cleanup-progress-bar"><i :style="{ width: cleanupProgress.percent + '%' }" /></div></div>
-        <div class="dialog-actions"><button class="button secondary" :disabled="cleaning || previewingCleanup" @click="confirmCleanup = false">取消</button><button class="button secondary" :disabled="!selectedCleanup.length || cleaning || previewingCleanup" @click="previewCleanup"><LoaderCircle v-if="previewingCleanup" :size="16" class="spin" /><Search v-else :size="16" /> 先预览</button><button class="button danger-solid" :disabled="cleaning || (selectedHasModelItems && (!modelStrongConfirm || modelConfirmPhrase.trim() !== '确认删除模型缓存'))" @click="runCleanup"><LoaderCircle v-if="cleaning" :size="16" class="spin" /><Trash2 v-else :size="16" /> {{ cleaning ? '正在移入' : '确认移入回收站' }}</button></div>
+                <div v-if="cleanupProgress" class="cleanup-progress"><div class="cleanup-progress-info"><LoaderCircle :size="14" class="spin" /><span>{{ cleanupProgress.message }}</span><b>{{ cleanupProgress.percent }}%</b></div><div class="cleanup-progress-bar"><i :style="{ width: cleanupProgress.percent + '%' }" /></div></div>
+        <div class="dialog-actions"><button class="button secondary" :disabled="cleaning || previewingCleanup" @click="confirmCleanup = false">取消</button><button class="button danger-solid" :disabled="cleaning || !confirmPhraseOk" @click="runCleanup"><LoaderCircle v-if="cleaning" :size="16" class="spin" /><Trash2 v-else :size="16" /> {{ cleaning ? '正在处理' : cleanupActionLabel }}</button></div>
       </section>
     </div>
 
@@ -3667,9 +4229,10 @@ watch(page, (p) => {
         <button class="dialog-close" aria-label="关闭" @click="showRecycleBin = false"><X :size="18" /></button>
         <span class="dialog-icon"><Recycle :size="26" /></span>
         <h2>回收站与清理记录</h2>
-        <p>删除的文件都在 <b>Windows 系统回收站</b> 中，资源管理器里右键即可还原到原位置（不额外占空间、卸载无残留）。下方是应用内每次清理留下的记录。<b v-if="systemRecycleBytes"> 当前系统回收站占用 {{ formatSize(systemRecycleBytes) }}</b></p>
+        <p>移入回收站的文件可在资源管理器里右键还原到原位置。永久删除的记录见「删除凭证」。<b v-if="systemRecycleBytes"> 当前系统回收站占用 {{ formatSize(systemRecycleBytes) }}</b></p>
         <div class="recycle-actions-row">
           <button class="button secondary compact" @click="openSystemRecycleBin"><FolderOpen :size="15" /> 打开系统回收站</button>
+          <button class="button secondary compact" @click="showRecycleBin = false; openReceipts()"><History :size="15" /> 删除凭证</button>
           <button class="button danger compact" :class="{ confirm: confirmEmptySystemBin }" @click="emptySystemRecycleBin"><LoaderCircle v-if="recycleBusy === 'empty'" :size="15" class="spin" /><Trash2 v-else :size="15" /> {{ confirmEmptySystemBin ? '再次点击确认清空' : '清空系统回收站' }}</button>
         </div>
         <div class="recycle-bin-subtitle"><History :size="15" /> 应用清理记录（{{ recycleEntries.length }} 条）</div>
@@ -3735,7 +4298,7 @@ watch(page, (p) => {
 </template>
 
 <style>
-:root{font-family:"Segoe UI","Microsoft YaHei",sans-serif;color:#1d2939;background:#f3f5f7;font-synthesis:none}*{box-sizing:border-box}body{margin:0;min-width:760px;min-height:100vh}button,input{font:inherit;letter-spacing:0}button{cursor:pointer}.app-shell{min-height:100vh;display:grid;grid-template-columns:232px 1fr}.sidebar{position:fixed;inset:0 auto 0 0;width:232px;background:#18212b;color:#f8fafc;padding:20px 14px 16px;display:flex;flex-direction:column;border-right:1px solid #111820}.brand{display:flex;align-items:center;gap:11px;padding:2px 6px 22px}.brand-mark{width:36px;height:36px;display:grid;place-items:center;background:#e8583e;color:#fff;border-radius:6px}.brand strong{display:block;font-size:14px}.brand small{display:block;color:#8f9dac;font-size:10px;margin-top:2px}.main-nav{display:grid;gap:3px;margin-bottom:22px}.main-nav button{height:39px;border:0;background:transparent;color:#93a0ae;border-radius:5px;padding:0 9px;display:grid;grid-template-columns:19px 1fr auto;gap:9px;align-items:center;text-align:left;font-size:11px}.main-nav button:hover{background:#202c38;color:#fff}.main-nav button.active{background:#273543;color:#fff}.main-nav button b{font-size:8px;color:#e9a295;background:#442b2b;padding:2px 6px;border-radius:8px}.sidebar-label{font-size:9px;color:#718096;text-transform:uppercase;padding:0 8px 7px}.drive-list{display:grid;gap:4px}.drive-button{border:0;background:transparent;color:#9eabb9;border-radius:5px;padding:9px;display:grid;grid-template-columns:18px 1fr 7px;gap:8px;text-align:left;align-items:center}.drive-button:hover{background:#202c38;color:#fff}.drive-button.active{background:#273543;color:#fff}.drive-button span b,.drive-button span small{display:block}.drive-button span b{font-size:11px;font-weight:600}.drive-button span small{font-size:9px;color:#728192;margin-top:2px}.drive-button i{width:6px;height:6px;background:#e8583e;border-radius:50%}.drive-button:disabled{cursor:not-allowed;opacity:.6}.drive-loading{font-size:10px;color:#8f9dac;padding:12px;display:flex;gap:8px}.sidebar-spacer{flex:1}.safety-note{display:flex;gap:9px;align-items:flex-start;color:#82cbb2;background:#1c302d;border:1px solid #29443e;border-radius:6px;padding:11px}.safety-note b,.safety-note span{display:block}.safety-note b{font-size:10px}.safety-note span{font-size:9px;color:#78a699;margin-top:2px;line-height:1.45}.preview-badge{display:flex;align-items:center;gap:6px;margin-top:10px;padding:8px;color:#f0c36d;font-size:10px}.version{font-size:9px;color:#556575;text-align:center;margin-top:15px}.workspace{grid-column:2;padding:26px 30px 48px;max-width:1500px;width:100%;margin:0 auto}.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px}.eyebrow{font-size:10px;color:#e8583e;font-weight:700}.topbar h1{font-size:24px;line-height:1.2;margin:4px 0 0;letter-spacing:0}.actions{display:flex;gap:8px}.button{height:38px;border-radius:5px;border:1px solid transparent;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 15px;font-size:11px;font-weight:650;white-space:nowrap}.button.primary{background:#e8583e;color:#fff;box-shadow:0 1px 2px #9f2e1e33}.button.primary:hover{background:#d94c34}.button.secondary{background:#fff;border-color:#d7dce2;color:#344054}.button.danger{background:#fff;border-color:#f2b4a9;color:#c43d28}.button.danger-solid{background:#c94331;color:#fff}.button.compact{height:32px;padding:0 10px}.button:disabled,.text-button:disabled,.check-button:disabled{opacity:.45;cursor:not-allowed}.alert{display:flex;align-items:center;gap:9px;padding:10px 12px;border-radius:5px;margin-bottom:12px;font-size:11px}.alert span{flex:1}.alert button{border:0;background:transparent;color:inherit;display:grid;place-items:center}.alert.error{background:#fef0ed;border:1px solid #f8c6bd;color:#9f2e1e}.alert.notice{background:#edf8f4;border:1px solid #b8e2d2;color:#176b50}.scan-strip{background:#fff;border:1px solid #dfe3e8;border-left:3px solid #e8583e;border-radius:5px;padding:13px 15px;margin-bottom:14px}.scan-line{display:flex;align-items:center;gap:8px;font-size:11px}.scan-line strong{flex:1}.scan-line b{color:#e8583e}.pulse-dot{width:7px;height:7px;border-radius:50%;background:#e8583e;box-shadow:0 0 0 4px #fae2dd}.progress-track{height:4px;background:#edf0f2;margin:11px 0 7px;border-radius:2px;overflow:hidden}.progress-track div{height:100%;background:#e8583e;transition:width .25s}.current-path{font-size:9px;color:#8a94a3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.metrics{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));background:#fff;border:1px solid #dfe3e8;border-radius:6px;margin-bottom:14px}.metric{min-height:106px;padding:20px;display:flex;align-items:center;gap:13px;border-right:1px solid #e7eaee}.metric:last-child{border:0}.metric-icon{width:36px;height:36px;border-radius:5px;display:grid;place-items:center}.metric-icon.coral{background:#fce9e5;color:#d94c34}.metric-icon.blue{background:#e7f0fb;color:#3475b8}.metric-icon.green{background:#e5f5ef;color:#218b68}.metric-icon.amber{background:#fbf1dc;color:#a66c09}.metric span,.metric small,.metric strong{display:block}.metric span{font-size:9px;color:#7d8896}.metric strong{font-size:20px;margin:3px 0;color:#1d2939}.metric small{font-size:9px;color:#98a2b3}.reclaim-band{display:flex;align-items:center;gap:14px;padding:15px 17px;background:#eff8f4;border:1px solid #bfe2d5;border-radius:6px;margin-bottom:14px;color:#176b50}.reclaim-icon{width:40px;height:40px;border-radius:5px;background:#d7eee6;display:grid;place-items:center}.reclaim-band>div:nth-child(2){flex:1}.reclaim-band span,.reclaim-band strong,.reclaim-band small{display:block}.reclaim-band span{font-size:9px}.reclaim-band strong{font-size:18px;margin:1px 0}.reclaim-band small{font-size:9px;color:#609381}.content-grid{display:grid;grid-template-columns:minmax(430px,1.35fr) minmax(300px,.65fr);gap:14px;margin-bottom:14px}.panel,.results-section{background:#fff;border:1px solid #dfe3e8;border-radius:6px}.panel{padding:18px 20px}.panel-heading{display:flex;justify-content:space-between;align-items:flex-start}.panel-heading h2{font-size:14px;margin:3px 0}.panel-heading small,.panel-kicker{font-size:9px;color:#98a2b3}.panel-kicker{text-transform:uppercase;font-weight:700}.distribution-body{display:flex;align-items:center;gap:28px;margin-top:14px}.donut{width:126px;height:126px;flex:none;border-radius:50%;display:grid;place-items:center}.donut>div{width:78px;height:78px;border-radius:50%;background:#fff;display:grid;place-content:center;text-align:center}.donut strong,.donut span{display:block}.donut strong{font-size:19px}.donut span{font-size:9px;color:#8a94a3;margin-top:2px}.legend{flex:1;display:grid;grid-template-columns:repeat(2,minmax(130px,1fr));gap:10px 16px}.legend>div{display:grid;grid-template-columns:7px 1fr auto;align-items:center;gap:7px;font-size:9px}.legend i{width:7px;height:7px;border-radius:2px}.legend b{font-size:10px}.health-score{width:38px;height:38px;border-radius:50%;background:#e5f5ef;color:#218b68;display:grid;place-items:center;font-size:13px;font-weight:700}.health-score.warn{background:#fbf1dc;color:#a66c09}.health-score.critical{background:#fce9e5;color:#c94331}.health-track{height:6px;background:#edf0f2;border-radius:3px;margin:21px 0 17px;overflow:hidden}.health-track i{display:block;height:100%;background:#38a47c;border-radius:3px}.health-panel ul{list-style:none;padding:0;margin:0;display:grid;gap:11px}.health-panel li{display:flex;align-items:center;gap:8px;font-size:10px;color:#667085}.insight-panel{margin-bottom:14px}.insight-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}.insight-grid button{border:1px solid #e4e7eb;border-radius:5px;background:#fafbfc;padding:12px;display:grid;grid-template-columns:34px 1fr 16px;gap:9px;align-items:center;text-align:left;color:#667085}.insight-grid button:hover{background:#f4f6f8;border-color:#cfd5dc}.insight-grid b,.insight-grid small{display:block}.insight-grid b{font-size:10px;color:#273443}.insight-grid small{font-size:8px;margin-top:3px}.insight-icon{width:34px;height:34px;border-radius:5px;display:grid;place-items:center}.insight-icon.green{background:#e5f5ef;color:#218b68}.insight-icon.amber{background:#fbf1dc;color:#a66c09}.insight-icon.blue{background:#e7f0fb;color:#3475b8}.cleanup-hero{background:#fff;color:#1d2939;border-radius:6px;padding:22px 24px;margin-bottom:14px;display:grid;grid-template-columns:1fr 1.4fr;align-items:center;gap:30px}.cleanup-hero>div:first-child>strong{display:block;font-size:30px;margin:5px 0}.cleanup-hero p{font-size:9px;color:#667085;margin:0}.cleanup-breakdown{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border-left:1px solid #e4e7eb;gap:0}.cleanup-breakdown div{padding:7px 20px;border-right:1px solid #3a4652}.cleanup-breakdown span,.cleanup-breakdown b{display:block}.cleanup-breakdown span{font-size:9px;color:#94a2b0}.cleanup-breakdown b{font-size:15px;margin-top:5px}.cleanup-list{padding:0;overflow:hidden}.cleanup-toolbar{min-height:69px;padding:14px 17px;border-bottom:1px solid #e4e7eb;display:flex;align-items:center;justify-content:space-between;gap:20px}.cleanup-toolbar h2{font-size:14px;margin:0}.cleanup-toolbar p{font-size:9px;color:#8a94a3;margin:3px 0 0}.cleanup-actions{display:flex;align-items:center;gap:10px}.text-button{border:0;background:transparent;color:#3475b8;font-size:10px}.cleanup-rows{display:grid}.cleanup-row{min-height:82px;padding:13px 17px;border-bottom:1px solid #edf0f2;display:grid;grid-template-columns:24px minmax(260px,1fr) 120px 96px;gap:13px;align-items:center}.check-button{width:20px;height:20px;border:1px solid #b8c0ca;border-radius:4px;background:#fff;color:#fff;display:grid;place-items:center;padding:0}.check-button.checked{background:#e8583e;border-color:#e8583e}.action-symbol{width:24px;height:24px;display:grid;place-items:center}.action-symbol.review{color:#b27b18}.action-symbol.system{color:#477ead}.cleanup-copy{min-width:0}.cleanup-copy>div{display:flex;align-items:center;gap:8px}.cleanup-copy b{font-size:11px}.cleanup-copy p{font-size:9px;color:#667085;margin:4px 0}.cleanup-copy small{display:block;font-size:8px;color:#98a2b3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.risk-badge{font-size:8px;padding:2px 6px;border-radius:3px;background:#e5f5ef;color:#218b68}.risk-badge.review{background:#fbf1dc;color:#94620d}.risk-badge.system{background:#e7f0fb;color:#3475b8}.risk-badge.developer{background:#e0f2fe;color:#0369a1}.cleanup-row.dev-row{background:#f8fbfd}.cleanup-row.highlight{outline:2px solid var(--accent);outline-offset:-2px;background:#f0f7ff}.cleanup-size{text-align:right}.cleanup-size b,.cleanup-size span{display:block}.cleanup-size b{font-size:13px}.cleanup-size span{font-size:8px;color:#98a2b3;margin-top:3px}.row-space{width:96px}.cleanup-footnote{display:flex;align-items:center;gap:8px;padding:12px 17px;background:#f7faf9;color:#4d7f6d;font-size:9px}.loading-state{height:300px;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;color:#8a94a3;font-size:10px}.results-section{overflow:hidden}.result-toolbar{height:58px;padding:0 16px;border-bottom:1px solid #e4e7eb;display:flex;align-items:center;justify-content:space-between}.tabs{align-self:stretch;display:flex;gap:20px}.tabs button{border:0;border-bottom:2px solid transparent;background:transparent;padding:2px 0 0;color:#7d8896;font-size:10px;font-weight:650}.tabs button.active{color:#1d2939;border-color:#e8583e}.tabs span{background:#eef0f2;border-radius:10px;padding:1px 6px;margin-left:4px;font-size:8px}.search{width:210px;height:32px;border:1px solid #d7dce2;border-radius:5px;display:flex;align-items:center;gap:7px;padding:0 9px;color:#98a2b3}.search:focus-within{border-color:#9ca8b4}.search input{border:0;outline:0;min-width:0;width:100%;font-size:10px;color:#344054}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;font-size:10px}th{height:36px;text-align:left;color:#8a94a3;font-size:9px;font-weight:650;background:#fafbfc;border-bottom:1px solid #e7eaee;padding:0 12px}td{height:52px;border-bottom:1px solid #eef0f2;padding:7px 12px;color:#475467}tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#fafbfc}.rank{width:42px;text-align:center;color:#98a2b3}.open-col{width:48px}.path-cell{display:flex;align-items:center;gap:10px;color:#3475b8;min-width:180px}.path-cell>div{min-width:0}.path-cell b,.path-cell span{display:block}.path-cell b{font-size:10px;color:#273443;max-width:310px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.path-cell span{font-size:8px;color:#98a2b3;margin-top:2px;max-width:310px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.path-cell.file{color:#9b6b15}.muted{color:#8a94a3}.path-text{max-width:380px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.share{min-width:145px}.share span{font-size:8px}.share i{display:block;height:4px;background:#edf0f2;border-radius:2px;margin-top:5px;overflow:hidden}.share em{display:block;height:100%;background:#4b8dcc;border-radius:2px}.share em.warm{background:#e7a82b}.share em.hot{background:#e8583e}.icon-button{width:30px;height:30px;border:0;background:transparent;color:#84909d;border-radius:4px;display:grid;place-items:center}.icon-button:hover{background:#eef1f3;color:#273443}.no-matches{padding:32px;text-align:center;color:#98a2b3;font-size:10px}.empty-state{min-height:360px;border:1px dashed #ccd2d9;border-radius:6px;background:#f8f9fa;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:32px}.empty-visual{width:88px;height:88px;border-radius:50%;background:#e9edf0;color:#617080;display:grid;place-items:center;position:relative}.empty-visual span{position:absolute;right:4px;bottom:4px;width:33px;height:33px;border-radius:50%;background:#e8583e;color:#fff;border:3px solid #f8f9fa;display:grid;place-items:center}.empty-state h2{font-size:16px;margin:16px 0 6px}.empty-state p{font-size:10px;color:#7d8896;max-width:440px;line-height:1.7;margin:0 0 18px}.modal-backdrop{position:fixed;inset:0;background:#10182099;z-index:20;display:grid;place-items:center;padding:20px}.confirm-dialog{width:min(440px,100%);background:#fff;border-radius:7px;padding:24px;position:relative;box-shadow:0 18px 55px #0e1726aa}.dialog-close{position:absolute;right:14px;top:14px;border:0;background:transparent;color:#7d8896;display:grid;place-items:center}.dialog-icon{width:46px;height:46px;border-radius:6px;background:#fce9e5;color:#c94331;display:grid;place-items:center}.confirm-dialog h2{font-size:17px;margin:15px 0 7px}.confirm-dialog>p{font-size:10px;line-height:1.6;color:#667085;margin:0 0 14px}.confirm-items{border:1px solid #e4e7eb;border-radius:5px;padding:5px 11px}.confirm-items div{height:33px;display:grid;grid-template-columns:16px 1fr auto;align-items:center;gap:7px;border-bottom:1px solid #edf0f2;font-size:10px;color:#218b68}.confirm-items div:last-child{border:0}.confirm-items b{color:#344054}.dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}.spin{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(max-width:1050px){.workspace{padding:22px 20px}.metrics{grid-template-columns:1fr 1fr}.metric:nth-child(2){border-right:0}.metric:nth-child(-n+2){border-bottom:1px solid #e7eaee}.content-grid{grid-template-columns:1fr}.cleanup-hero{grid-template-columns:1fr}.cleanup-breakdown{border-left:0;border-top:1px solid #3a4652}.cleanup-breakdown div:first-child{padding-left:0}.insight-grid{grid-template-columns:1fr}.cleanup-row{grid-template-columns:24px minmax(220px,1fr) 100px 90px}}@media(max-width:800px){body{min-width:0}.app-shell{display:block}.sidebar{position:static;width:100%;height:auto;padding:12px 14px;display:grid;grid-template-columns:1fr auto;align-items:center}.brand{padding:0}.main-nav,.sidebar-label,.drive-list,.sidebar-spacer,.safety-note,.version{display:none}.preview-badge{margin:0}.workspace{display:block;padding:18px 14px}.topbar{align-items:flex-start}.topbar h1{font-size:20px}.actions .button.secondary{width:38px;padding:0;font-size:0}.metrics{grid-template-columns:1fr 1fr}.metric{padding:14px;min-height:90px}.metric-icon{display:none}.distribution-body{gap:16px}.legend{grid-template-columns:1fr}.reclaim-band{align-items:flex-start;flex-wrap:wrap}.reclaim-band .button{width:100%}.cleanup-breakdown div{padding:7px 10px}.cleanup-toolbar{align-items:flex-start;flex-direction:column}.cleanup-actions{width:100%;justify-content:space-between}.cleanup-row{grid-template-columns:24px 1fr 88px}.cleanup-row>.button,.row-space{grid-column:2 / 4;justify-self:start}.result-toolbar{height:auto;padding:10px;gap:10px;align-items:stretch;flex-direction:column}.tabs{height:36px}.search{width:100%}}
+:root{font-family:"Segoe UI","Microsoft YaHei",sans-serif;color:#1d2939;background:#f3f5f7;font-synthesis:none}*{box-sizing:border-box}body{margin:0;min-width:760px;min-height:100vh}button,input{font:inherit;letter-spacing:0}button{cursor:pointer}.app-shell{min-height:100vh;display:grid;grid-template-columns:232px 1fr}.sidebar{position:fixed;inset:0 auto 0 0;width:232px;background:#18212b;color:#f8fafc;padding:20px 14px 16px;display:flex;flex-direction:column;border-right:1px solid #111820}.brand{display:flex;align-items:center;gap:11px;padding:2px 6px 22px}.brand-mark{width:36px;height:36px;display:grid;place-items:center;background:#e8583e;color:#fff;border-radius:6px}.brand strong{display:block;font-size:14px}.brand small{display:block;color:#8f9dac;font-size:10px;margin-top:2px}.main-nav{display:grid;gap:3px;margin-bottom:22px}.main-nav button{height:39px;border:0;background:transparent;color:#93a0ae;border-radius:5px;padding:0 9px;display:grid;grid-template-columns:19px 1fr auto;gap:9px;align-items:center;text-align:left;font-size:11px}.main-nav button:hover{background:#202c38;color:#fff}.main-nav button.active{background:#273543;color:#fff}.main-nav button b{font-size:8px;color:#e9a295;background:#442b2b;padding:2px 6px;border-radius:8px}.sidebar-label{font-size:9px;color:#718096;text-transform:uppercase;padding:0 8px 7px}.drive-list{display:grid;gap:4px}.drive-button{border:0;background:transparent;color:#9eabb9;border-radius:5px;padding:9px;display:grid;grid-template-columns:18px 1fr 7px;gap:8px;text-align:left;align-items:center}.drive-button:hover{background:#202c38;color:#fff}.drive-button.active{background:#273543;color:#fff}.drive-button span b,.drive-button span small{display:block}.drive-button span b{font-size:11px;font-weight:600}.drive-button span small{font-size:9px;color:#728192;margin-top:2px}.drive-button i{width:6px;height:6px;background:#e8583e;border-radius:50%}.drive-button:disabled{cursor:not-allowed;opacity:.6}.drive-loading{font-size:10px;color:#8f9dac;padding:12px;display:flex;gap:8px}.sidebar-spacer{flex:1}.safety-note{display:flex;gap:9px;align-items:flex-start;color:#82cbb2;background:#1c302d;border:1px solid #29443e;border-radius:6px;padding:11px}.safety-note b,.safety-note span{display:block}.safety-note b{font-size:10px}.safety-note span{font-size:9px;color:#78a699;margin-top:2px;line-height:1.45}.preview-badge{display:flex;align-items:center;gap:6px;margin-top:10px;padding:8px;color:#f0c36d;font-size:10px}.version{font-size:9px;color:#556575;text-align:center;margin-top:15px}.workspace{grid-column:2;padding:26px 30px 48px;max-width:1500px;width:100%;margin:0 auto}.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:22px}.eyebrow{font-size:10px;color:#e8583e;font-weight:700}.topbar h1{font-size:24px;line-height:1.2;margin:4px 0 0;letter-spacing:0}.actions{display:flex;gap:8px}.button{height:38px;border-radius:5px;border:1px solid transparent;display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:0 15px;font-size:11px;font-weight:650;white-space:nowrap}.button.primary{background:#e8583e;color:#fff;box-shadow:0 1px 2px #9f2e1e33}.button.primary:hover{background:#d94c34}.button.secondary{background:#fff;border-color:#d7dce2;color:#344054}.button.danger{background:#fff;border-color:#f2b4a9;color:#c43d28}.button.danger-solid{background:#c94331;color:#fff}.button.compact{height:32px;padding:0 10px}.button:disabled,.text-button:disabled,.check-button:disabled{opacity:.45;cursor:not-allowed}.alert{display:flex;align-items:center;gap:9px;padding:10px 12px;border-radius:5px;margin-bottom:12px;font-size:11px}.alert span{flex:1}.alert button{border:0;background:transparent;color:inherit;display:grid;place-items:center}.alert.error{background:#fef0ed;border:1px solid #f8c6bd;color:#9f2e1e}.alert.notice{background:#edf8f4;border:1px solid #b8e2d2;color:#176b50}.scan-strip{background:#fff;border:1px solid #dfe3e8;border-left:3px solid #e8583e;border-radius:5px;padding:13px 15px;margin-bottom:14px}.scan-line{display:flex;align-items:center;gap:8px;font-size:11px}.scan-line strong{flex:1}.scan-line b{color:#e8583e}.pulse-dot{width:7px;height:7px;border-radius:50%;background:#e8583e;box-shadow:0 0 0 4px #fae2dd}.progress-track{height:4px;background:#edf0f2;margin:11px 0 7px;border-radius:2px;overflow:hidden}.progress-track div{height:100%;background:#e8583e;transition:width .25s}.current-path{font-size:9px;color:#8a94a3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.metrics{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));background:#fff;border:1px solid #dfe3e8;border-radius:6px;margin-bottom:14px}.metric{min-height:106px;padding:20px;display:flex;align-items:center;gap:13px;border-right:1px solid #e7eaee}.metric:last-child{border:0}.metric-icon{width:36px;height:36px;border-radius:5px;display:grid;place-items:center}.metric-icon.coral{background:#fce9e5;color:#d94c34}.metric-icon.blue{background:#e7f0fb;color:#3475b8}.metric-icon.green{background:#e5f5ef;color:#218b68}.metric-icon.amber{background:#fbf1dc;color:#a66c09}.metric span,.metric small,.metric strong{display:block}.metric span{font-size:9px;color:#7d8896}.metric strong{font-size:20px;margin:3px 0;color:#1d2939}.metric small{font-size:9px;color:#98a2b3}.reclaim-band{display:flex;align-items:center;gap:14px;padding:15px 17px;background:#eff8f4;border:1px solid #bfe2d5;border-radius:6px;margin-bottom:14px;color:#176b50}.reclaim-icon{width:40px;height:40px;border-radius:5px;background:#d7eee6;display:grid;place-items:center}.reclaim-band>div:nth-child(2){flex:1}.reclaim-band span,.reclaim-band strong,.reclaim-band small{display:block}.reclaim-band span{font-size:9px}.reclaim-band strong{font-size:18px;margin:1px 0}.reclaim-band small{font-size:9px;color:#609381}.content-grid{display:grid;grid-template-columns:minmax(430px,1.35fr) minmax(300px,.65fr);gap:14px;margin-bottom:14px}.panel,.results-section{background:#fff;border:1px solid #dfe3e8;border-radius:6px}.panel{padding:18px 20px}.panel-heading{display:flex;justify-content:space-between;align-items:flex-start}.panel-heading h2{font-size:14px;margin:3px 0}.panel-heading small,.panel-kicker{font-size:9px;color:#98a2b3}.panel-kicker{text-transform:uppercase;font-weight:700}.distribution-body{display:flex;align-items:center;gap:28px;margin-top:14px}.donut{width:126px;height:126px;flex:none;border-radius:50%;display:grid;place-items:center}.donut>div{width:78px;height:78px;border-radius:50%;background:#fff;display:grid;place-content:center;text-align:center}.donut strong,.donut span{display:block}.donut strong{font-size:19px}.donut span{font-size:9px;color:#8a94a3;margin-top:2px}.legend{flex:1;display:grid;grid-template-columns:repeat(2,minmax(130px,1fr));gap:10px 16px}.legend>div{display:grid;grid-template-columns:7px 1fr auto;align-items:center;gap:7px;font-size:9px}.legend i{width:7px;height:7px;border-radius:2px}.legend b{font-size:10px}.health-score{width:38px;height:38px;border-radius:50%;background:#e5f5ef;color:#218b68;display:grid;place-items:center;font-size:13px;font-weight:700}.health-score.warn{background:#fbf1dc;color:#a66c09}.health-score.critical{background:#fce9e5;color:#c94331}.health-track{height:6px;background:#edf0f2;border-radius:3px;margin:21px 0 17px;overflow:hidden}.health-track i{display:block;height:100%;background:#38a47c;border-radius:3px}.health-panel ul{list-style:none;padding:0;margin:0;display:grid;gap:11px}.health-panel li{display:flex;align-items:center;gap:8px;font-size:10px;color:#667085}.insight-panel{margin-bottom:14px}.insight-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:14px}.insight-grid button{border:1px solid #e4e7eb;border-radius:5px;background:#fafbfc;padding:12px;display:grid;grid-template-columns:34px 1fr 16px;gap:9px;align-items:center;text-align:left;color:#667085}.insight-grid button:hover{background:#f4f6f8;border-color:#cfd5dc}.insight-grid b,.insight-grid small{display:block}.insight-grid b{font-size:10px;color:#273443}.insight-grid small{font-size:8px;margin-top:3px}.insight-icon{width:34px;height:34px;border-radius:5px;display:grid;place-items:center}.insight-icon.green{background:#e5f5ef;color:#218b68}.insight-icon.amber{background:#fbf1dc;color:#a66c09}.insight-icon.blue{background:#e7f0fb;color:#3475b8}.cleanup-hero{background:#fff;color:#1d2939;border-radius:6px;padding:22px 24px;margin-bottom:14px;display:grid;grid-template-columns:1fr 1.4fr;align-items:center;gap:30px}.cleanup-hero>div:first-child>strong{display:block;font-size:30px;margin:5px 0}.cleanup-hero p{font-size:9px;color:#667085;margin:0}.cleanup-breakdown{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));border-left:1px solid #e4e7eb;gap:0}.cleanup-breakdown div{padding:7px 20px;border-right:1px solid #3a4652}.cleanup-breakdown span,.cleanup-breakdown b{display:block}.cleanup-breakdown span{font-size:9px;color:#94a2b0}.cleanup-breakdown b{font-size:15px;margin-top:5px}.cleanup-list{padding:0;overflow:hidden}.cleanup-toolbar{min-height:69px;padding:14px 17px;border-bottom:1px solid #e4e7eb;display:flex;align-items:center;justify-content:space-between;gap:20px}.cleanup-toolbar h2{font-size:14px;margin:0}.cleanup-toolbar p{font-size:9px;color:#8a94a3;margin:3px 0 0}.cleanup-actions{display:flex;align-items:center;gap:10px}.text-button{border:0;background:transparent;color:#3475b8;font-size:10px}.cleanup-rows{display:grid}.cleanup-row{min-height:82px;padding:13px 17px;border-bottom:1px solid #edf0f2;display:grid;grid-template-columns:24px minmax(260px,1fr) 120px 96px;gap:13px;align-items:center}.check-button{width:20px;height:20px;border:1px solid #b8c0ca;border-radius:4px;background:#fff;color:#fff;display:grid;place-items:center;padding:0}.check-button.checked{background:#e8583e;border-color:#e8583e}.action-symbol{width:24px;height:24px;display:grid;place-items:center}.action-symbol.review{color:#b27b18}.action-symbol.system{color:#477ead}.cleanup-copy{min-width:0}.cleanup-copy>div{display:flex;align-items:center;gap:8px}.cleanup-copy b{font-size:11px}.cleanup-copy p{font-size:9px;color:#667085;margin:4px 0}.cleanup-copy small{display:block;font-size:8px;color:#98a2b3;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.risk-badge{font-size:8px;padding:2px 6px;border-radius:3px;background:#e5f5ef;color:#218b68}.risk-badge.review{background:#fbf1dc;color:#94620d}.risk-badge.system{background:#e7f0fb;color:#3475b8}.risk-badge.developer{background:#e0f2fe;color:#0369a1}.cleanup-row.dev-row{background:#f8fbfd}.cleanup-row.highlight{outline:2px solid var(--accent);outline-offset:-2px;background:#f0f7ff}.cleanup-size{text-align:right}.cleanup-size b,.cleanup-size span{display:block}.cleanup-size b{font-size:13px}.cleanup-size span{font-size:8px;color:#98a2b3;margin-top:3px}.row-space{width:96px}.cleanup-footnote{display:flex;align-items:center;gap:8px;padding:12px 17px;background:#f7faf9;color:#4d7f6d;font-size:9px}.loading-state{height:300px;display:flex;flex-direction:column;gap:10px;align-items:center;justify-content:center;color:#8a94a3;font-size:10px}.results-section{overflow:hidden}.result-toolbar{height:58px;padding:0 16px;border-bottom:1px solid #e4e7eb;display:flex;align-items:center;justify-content:space-between}.tabs{align-self:stretch;display:flex;gap:20px}.tabs button{border:0;border-bottom:2px solid transparent;background:transparent;padding:2px 0 0;color:#7d8896;font-size:10px;font-weight:650}.tabs button.active{color:#1d2939;border-color:#e8583e}.tabs span{background:#eef0f2;border-radius:10px;padding:1px 6px;margin-left:4px;font-size:8px}.search{width:210px;height:32px;border:1px solid #d7dce2;border-radius:5px;display:flex;align-items:center;gap:7px;padding:0 9px;color:#98a2b3}.search:focus-within{border-color:#9ca8b4}.search input{border:0;outline:0;min-width:0;width:100%;font-size:10px;color:#344054}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;font-size:10px}th{height:36px;text-align:left;color:#8a94a3;font-size:9px;font-weight:650;background:#fafbfc;border-bottom:1px solid #e7eaee;padding:0 12px}td{height:52px;border-bottom:1px solid #eef0f2;padding:7px 12px;color:#475467}tbody tr:last-child td{border-bottom:0}tbody tr:hover{background:#fafbfc}.rank{width:42px;text-align:center;color:#98a2b3}.open-col{width:48px}.path-cell{display:flex;align-items:center;gap:10px;color:#3475b8;min-width:180px}.path-cell>div{min-width:0}.path-cell b,.path-cell span{display:block}.path-cell b{font-size:10px;color:#273443;max-width:310px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.path-cell span{font-size:8px;color:#98a2b3;margin-top:2px;max-width:310px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.path-cell.file{color:#9b6b15}.muted{color:#8a94a3}.path-text{max-width:380px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.share{min-width:145px}.share span{font-size:8px}.share i{display:block;height:4px;background:#edf0f2;border-radius:2px;margin-top:5px;overflow:hidden}.share em{display:block;height:100%;background:#4b8dcc;border-radius:2px}.share em.warm{background:#e7a82b}.share em.hot{background:#e8583e}.icon-button{width:30px;height:30px;border:0;background:transparent;color:#84909d;border-radius:4px;display:grid;place-items:center}.icon-button:hover{background:#eef1f3;color:#273443}.no-matches{padding:32px;text-align:center;color:#98a2b3;font-size:10px}.empty-state{min-height:360px;border:1px dashed #ccd2d9;border-radius:6px;background:#f8f9fa;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:32px}.empty-visual{width:88px;height:88px;border-radius:50%;background:#e9edf0;color:#617080;display:grid;place-items:center;position:relative}.empty-visual span{position:absolute;right:4px;bottom:4px;width:33px;height:33px;border-radius:50%;background:#e8583e;color:#fff;border:3px solid #f8f9fa;display:grid;place-items:center}.empty-state h2{font-size:16px;margin:16px 0 6px}.empty-state p{font-size:10px;color:#7d8896;max-width:440px;line-height:1.7;margin:0 0 18px}.modal-backdrop{position:fixed;inset:0;background:#10182099;z-index:20;display:grid;place-items:center;padding:20px}.confirm-dialog{width:min(440px,100%);background:#fff;border-radius:7px;padding:24px;position:relative;box-shadow:0 18px 55px #0e1726aa}.dialog-close{position:absolute;right:14px;top:14px;border:0;background:transparent;color:#7d8896;display:grid;place-items:center}.dialog-icon{width:46px;height:46px;border-radius:6px;background:#fce9e5;color:#c94331;display:grid;place-items:center}.confirm-dialog h2{font-size:17px;margin:15px 0 7px}.confirm-dialog>p{font-size:10px;line-height:1.6;color:#667085;margin:0 0 14px}.confirm-items{border:1px solid #e4e7eb;border-radius:5px;padding:5px 11px}.confirm-items div{min-height:33px;display:grid;grid-template-columns:16px minmax(0,1fr) auto auto;align-items:center;gap:8px;padding:5px 0;border-bottom:1px solid #edf0f2;font-size:10px;color:#218b68}.confirm-items div>span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.confirm-items .disposition-tag{margin-left:0}.confirm-items div>b{justify-self:end}.confirm-items div:last-child{border:0}.confirm-items b{color:#344054}.dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}.spin{animation:spin 1s linear infinite}@keyframes spin{to{transform:rotate(360deg)}}@media(max-width:1050px){.workspace{padding:22px 20px}.metrics{grid-template-columns:1fr 1fr}.metric:nth-child(2){border-right:0}.metric:nth-child(-n+2){border-bottom:1px solid #e7eaee}.content-grid{grid-template-columns:1fr}.cleanup-hero{grid-template-columns:1fr}.cleanup-breakdown{border-left:0;border-top:1px solid #3a4652}.cleanup-breakdown div:first-child{padding-left:0}.insight-grid{grid-template-columns:1fr}.cleanup-row{grid-template-columns:24px minmax(220px,1fr) 100px 90px}}@media(max-width:800px){body{min-width:0}.app-shell{display:block}.sidebar{position:static;width:100%;height:auto;padding:12px 14px;display:grid;grid-template-columns:1fr auto;align-items:center}.brand{padding:0}.main-nav,.sidebar-label,.drive-list,.sidebar-spacer,.safety-note,.version{display:none}.preview-badge{margin:0}.workspace{display:block;padding:18px 14px}.topbar{align-items:flex-start}.topbar h1{font-size:20px}.actions .button.secondary{width:38px;padding:0;font-size:0}.metrics{grid-template-columns:1fr 1fr}.metric{padding:14px;min-height:90px}.metric-icon{display:none}.distribution-body{gap:16px}.legend{grid-template-columns:1fr}.reclaim-band{align-items:flex-start;flex-wrap:wrap}.reclaim-band .button{width:100%}.cleanup-breakdown div{padding:7px 10px}.cleanup-toolbar{align-items:flex-start;flex-direction:column}.cleanup-actions{width:100%;justify-content:space-between}.cleanup-row{grid-template-columns:24px 1fr 88px}.cleanup-row>.button,.row-space{grid-column:2 / 4;justify-self:start}.result-toolbar{height:auto;padding:10px;gap:10px;align-items:stretch;flex-direction:column}.tabs{height:36px}.search{width:100%}}
 :root{--accent:#2f79c5;--accent-hover:#276bad;--accent-soft:#e7f0fb;--accent-ink:#235f99;--sidebar:#172331;--sidebar-hover:#1e2e3d;--sidebar-active:#24384a}:root[data-accent="forest"]{--accent:#23866b;--accent-hover:#1d735b;--accent-soft:#e2f2ec;--accent-ink:#176a53;--sidebar:#172824;--sidebar-hover:#1e342e;--sidebar-active:#29443b}:root[data-accent="coral"]{--accent:#e8583e;--accent-hover:#d94c34;--accent-soft:#fce9e5;--accent-ink:#c94331;--sidebar:#18212b;--sidebar-hover:#202c38;--sidebar-active:#273543}:root[data-accent="cherry"]{--accent:#c94c5f;--accent-hover:#b84052;--accent-soft:#f8e5e8;--accent-ink:#a93648;--sidebar:#281b22;--sidebar-hover:#36252e;--sidebar-active:#462e39}:root[data-accent="graphite"]{--accent:#52606f;--accent-hover:#43505e;--accent-soft:#e8ebee;--accent-ink:#3d4955;--sidebar:#161b22;--sidebar-hover:#20262e;--sidebar-active:#2a323c}.sidebar{background:var(--sidebar)}.main-nav button:hover,.drive-button:hover{background:var(--sidebar-hover)}.main-nav button.active,.drive-button.active{background:var(--sidebar-active)}.brand-mark,.button.primary,.check-button.checked,.empty-visual span{background:var(--accent)}.button.primary:hover{background:var(--accent-hover)}.eyebrow,.scan-line b{color:var(--accent)}.drive-button i,.pulse-dot{background:var(--accent)}.pulse-dot{box-shadow:0 0 0 4px var(--accent-soft)}.scan-strip{border-left-color:var(--accent)}.progress-track div{background:var(--accent)}.metric-icon.coral{background:var(--accent-soft);color:var(--accent-ink)}.tabs button.active{border-color:var(--accent)}.theme-trigger{width:100%;height:43px;border:0;background:transparent;color:#93a0ae;border-radius:5px;padding:0 9px;margin-bottom:8px;display:grid;grid-template-columns:19px 1fr 16px;gap:9px;align-items:center;text-align:left}.theme-trigger:hover{background:var(--sidebar-hover);color:#fff}.theme-trigger b,.theme-trigger small{display:block}.theme-trigger b{font-size:10px}.theme-trigger small{font-size:8px;color:#748494;margin-top:2px}.theme-popover{position:fixed;left:244px;bottom:18px;width:304px;background:#fff;color:#273443;border:1px solid #d7dce2;border-radius:7px;padding:16px;box-shadow:0 16px 42px #10182044;z-index:30}.theme-head{display:flex;justify-content:space-between;align-items:flex-start}.theme-head h2{font-size:14px;margin:3px 0 12px}.theme-head button{border:0;background:transparent;color:#84909d;display:grid;place-items:center}.theme-options{display:grid;grid-template-columns:1fr 1fr;gap:7px}.theme-options button{height:52px;border:1px solid #e1e5e9;background:#fafbfc;border-radius:5px;padding:7px;display:grid;grid-template-columns:42px 1fr 14px;align-items:center;gap:7px;text-align:left;color:#475467}.theme-options button:hover{background:#f3f5f7}.theme-options button.active{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}.theme-options button>i{width:42px;height:26px;display:flex;border-radius:4px;overflow:hidden}.theme-options button>i em{flex:1}.theme-options button>span{font-size:9px}.theme-options button>svg{color:var(--accent)}.theme-popover>p{font-size:8px;color:#98a2b3;margin:11px 0 0}.insight-grid{grid-template-columns:repeat(auto-fit,minmax(210px,1fr))}.insight-icon.neutral{background:var(--accent-soft);color:var(--accent-ink)}.sidebar-drive-title{display:flex;align-items:center;justify-content:space-between}.sidebar-drive-title button{border:0;background:transparent;color:#718096;padding:2px;display:grid;place-items:center}.sidebar-drive-title button:hover{color:#fff}.folder-scan-strip{border-left-color:var(--accent)}.folder-picker-band{display:flex;align-items:center;gap:12px;padding:15px 17px;margin-bottom:14px;background:#eef5fc;border:1px solid #c7dcef;border-radius:6px;color:#2f6fae}.folder-picker-band>span{width:38px;height:38px;border-radius:5px;background:#dceaf7;display:grid;place-items:center}.folder-picker-band>div{flex:1}.folder-picker-band b,.folder-picker-band small{display:block}.folder-picker-band b{font-size:11px;color:#274b6d}.folder-picker-band small{font-size:9px;color:#66839e;margin-top:3px}.folder-detail-head{display:grid;grid-template-columns:32px 42px 1fr auto;gap:11px;align-items:center;margin-bottom:12px}.back-button{background:#f2f4f6}.folder-detail-icon{width:42px;height:42px;border-radius:5px;background:var(--accent-soft);color:var(--accent-ink);display:grid;place-items:center}.folder-detail-head h2{font-size:15px;margin:2px 0}.folder-detail-head p{font-size:9px;color:#8a94a3;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.folder-metrics{display:grid;grid-template-columns:repeat(4,1fr);background:#202c37;color:#fff;border-radius:6px;margin-bottom:12px}.folder-metrics div{padding:17px 20px;border-right:1px solid #3a4652}.folder-metrics div:last-child{border:0}.folder-metrics span,.folder-metrics b,.folder-metrics small{display:block}.folder-metrics span{font-size:9px;color:#94a2b0}.folder-metrics b{font-size:17px;margin:4px 0}.folder-metrics small{font-size:8px;color:#82919f}.folder-contents{padding:0;overflow:hidden}.folder-content-heading{padding:15px 17px;border-bottom:1px solid #e4e7eb;align-items:center}.folder-analysis-rows{display:grid}.folder-analysis-row{min-height:86px;padding:13px 17px;border-bottom:1px solid #edf0f2;display:grid;grid-template-columns:26px minmax(280px,1fr) 210px 112px;gap:12px;align-items:center}.folder-kind{color:var(--accent)}.folder-kind.file{color:#a66c09}.folder-item-copy{min-width:0}.folder-item-copy>div{display:flex;align-items:center;gap:7px}.folder-item-copy b{font-size:11px;max-width:330px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.folder-item-copy p{font-size:9px;color:#667085;margin:4px 0;line-height:1.35}.folder-item-copy small{font-size:8px;color:#98a2b3}.folder-risk{font-size:8px;padding:2px 6px;border-radius:3px}.folder-risk.rebuildable{background:#e5f5ef;color:#218b68}.folder-risk.review{background:#fbf1dc;color:#94620d}.folder-risk.protected{background:#fce9e5;color:#c94331}.folder-size-bar>div{display:flex;justify-content:space-between;align-items:center}.folder-size-bar b{font-size:11px}.folder-size-bar span{font-size:8px;color:#8a94a3}.folder-size-bar i{height:5px;background:#edf0f2;border-radius:3px;display:block;margin-top:6px;overflow:hidden}.folder-size-bar em{display:block;height:100%;background:#e7a82b}.folder-size-bar em.rebuildable{background:#38a47c}.folder-size-bar em.protected{background:#e8583e}.folder-row-actions,.table-actions{display:flex;align-items:center;justify-content:flex-end;gap:3px}.folder-note{border-top:0}.empty-actions{display:flex;gap:8px}.open-col{width:92px}.table-actions .icon-button:first-child{color:var(--accent)}@media(max-width:1050px){.folder-analysis-row{grid-template-columns:26px minmax(220px,1fr) 170px 100px}.folder-metrics{grid-template-columns:1fr 1fr}.folder-metrics div:nth-child(2){border-right:0}.folder-metrics div:nth-child(-n+2){border-bottom:1px solid #3a4652}}
 @media(max-width:800px){.main-nav{display:flex;grid-column:1 / -1;gap:4px;margin:10px 0 0;overflow:auto}.main-nav button{display:grid;flex:1;min-width:110px;grid-template-columns:18px 1fr auto}.folder-detail-head{grid-template-columns:32px 38px 1fr}.folder-detail-head>.button{grid-column:3}.folder-analysis-row{grid-template-columns:24px 1fr 90px}.folder-size-bar{grid-column:2 / 4}.folder-row-actions{grid-column:2 / 4;justify-content:flex-start}.folder-picker-band{align-items:flex-start;flex-wrap:wrap}.folder-picker-band .button{width:100%}.empty-actions{flex-direction:column;width:100%}}
 :root{--accent-gradient:var(--accent);--accent-contrast:#fff}:root[data-accent="mintrose"]{--accent:#4c9386;--accent-hover:#3f7e72;--accent-soft:#e2f7f1;--accent-ink:#2b6f64;--accent-gradient:linear-gradient(135deg,#A9F1DF,#FFBBBB);--accent-contrast:#173b37;--sidebar:#10211f;--sidebar-hover:#19302c;--sidebar-active:#24443d}:root[data-accent="lavenderteal"]{--accent:#278b80;--accent-hover:#20766d;--accent-soft:#e3f3f1;--accent-ink:#1d6a62;--accent-gradient:linear-gradient(135deg,#D8B5FF,#1EAE98);--accent-contrast:#102e2a;--sidebar:#151c2a;--sidebar-hover:#202a3b;--sidebar-active:#29364b}.brand-mark,.button.primary{background:var(--accent-gradient);color:var(--accent-contrast)}.collapse-button{position:absolute;right:5px;top:29px;width:28px;height:28px;border:0;background:transparent;color:#778796;border-radius:4px;display:grid;place-items:center}.collapse-button:hover{background:var(--sidebar-hover);color:#fff}.app-shell.collapsed{grid-template-columns:72px 1fr}.sidebar.collapsed{width:72px;padding-left:10px;padding-right:10px}.sidebar.collapsed .brand{justify-content:center;padding-left:0;padding-right:0}.sidebar.collapsed .brand>div,.sidebar.collapsed .main-nav span,.sidebar.collapsed .main-nav b,.sidebar.collapsed .sidebar-label span,.sidebar.collapsed .sidebar-drive-title button,.sidebar.collapsed .drive-button span,.sidebar.collapsed .drive-button i,.sidebar.collapsed .theme-trigger span,.sidebar.collapsed .theme-trigger>svg:last-child,.sidebar.collapsed .safety-note,.sidebar.collapsed .preview-badge,.sidebar.collapsed .version{display:none}.sidebar.collapsed .collapse-button{right:-12px;top:67px;background:#fff;color:#52606f;border:1px solid #d7dce2;z-index:3}.sidebar.collapsed .main-nav button,.sidebar.collapsed .drive-button,.sidebar.collapsed .theme-trigger{display:grid;grid-template-columns:1fr;place-items:center;padding:0}.sidebar.collapsed .sidebar-label{height:10px}.sidebar.collapsed .theme-popover{left:84px}.analysis-tabs{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;padding:10px}.analysis-tabs button{height:58px;border:1px solid transparent;background:transparent;border-radius:5px;padding:0 13px;display:flex;align-items:center;gap:10px;text-align:left;color:#7d8896}.analysis-tabs button:hover{background:#f4f6f8}.analysis-tabs button.active{background:var(--accent-soft);border-color:var(--accent);color:var(--accent-ink)}.analysis-tabs b,.analysis-tabs small{display:block}.analysis-tabs b{font-size:11px}.analysis-tabs small{font-size:8px;margin-top:3px;color:#8793a0}.analysis-toolbar{display:flex;align-items:center;justify-content:space-between;gap:24px;margin-bottom:14px}.analysis-toolbar h2{font-size:14px;margin:3px 0}.analysis-toolbar p{font-size:9px;color:#7d8896;margin:0}.duplicate-controls{display:flex;align-items:center;gap:8px}.size-segments{display:flex;background:#edf0f2;border-radius:5px;padding:2px}.size-segments button{height:30px;border:0;background:transparent;border-radius:4px;padding:0 9px;color:#667085;font-size:9px}.size-segments button.active{background:#fff;color:var(--accent-ink);box-shadow:0 1px 3px #10182022}.analysis-metrics{display:grid;grid-template-columns:repeat(4,1fr);background:#202c37;color:#fff;border-radius:6px;margin-bottom:14px}.analysis-metrics>div{padding:17px 20px;border-right:1px solid #3a4652}.analysis-metrics>div:last-child{border:0}.analysis-metrics span,.analysis-metrics b,.analysis-metrics small{display:block}.analysis-metrics span{font-size:9px;color:#94a2b0}.analysis-metrics b{font-size:18px;margin:4px 0}.analysis-metrics small{font-size:8px;color:#82919f}.duplicate-results{padding:0;overflow:hidden}.duplicate-results>.panel-heading{padding:16px 18px;border-bottom:1px solid #e4e7eb}.duplicate-groups{display:grid}.duplicate-group{padding:14px 18px;border-bottom:1px solid #e9ecef}.duplicate-group-head{display:grid;grid-template-columns:24px 1fr auto;gap:9px;align-items:center}.duplicate-group-head>span{width:22px;height:22px;border-radius:4px;background:var(--accent-soft);color:var(--accent-ink);display:grid;place-items:center;font-size:9px;font-weight:700}.duplicate-group-head b,.duplicate-group-head small{display:block}.duplicate-group-head b{font-size:11px}.duplicate-group-head small{font-size:8px;color:#98a2b3;margin-top:2px}.duplicate-group-head strong{font-size:11px;color:#c94331}.duplicate-paths{margin:9px 0 0 33px;background:#f8f9fa;border:1px solid #eceff2;border-radius:5px;padding:4px 9px}.duplicate-paths>div{height:34px;display:grid;grid-template-columns:17px 1fr 30px;gap:7px;align-items:center;border-bottom:1px solid #eceff2;color:#7d8896}.duplicate-paths>div:last-child{border:0}.duplicate-paths span{font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.analysis-empty{min-height:300px}.history-summary{padding:0;overflow:hidden}.history-summary>.panel-heading{padding:17px 20px}.history-delta{text-align:right}.history-delta span,.history-delta b{display:block}.history-delta span{font-size:8px;color:#98a2b3}.history-delta b{font-size:14px;color:#c94331;margin-top:3px}.history-delta.down b{color:#218b68}.trend-chart{height:245px;padding:18px 24px 8px;display:flex;align-items:flex-end;gap:10px;border-top:1px solid #edf0f2;border-bottom:1px solid #edf0f2;overflow-x:auto}.trend-column{height:100%;min-width:44px;flex:1;display:grid;grid-template-rows:18px 1fr 22px;text-align:center}.trend-value{font-size:8px;color:#667085}.trend-track{height:100%;background:#f0f2f4;border-radius:4px 4px 0 0;display:flex;align-items:flex-end;overflow:hidden}.trend-track i{width:100%;min-height:2px;background:var(--accent-gradient);border-radius:4px 4px 0 0}.trend-column>span{font-size:8px;color:#8a94a3;padding-top:6px}.history-list{display:grid}.history-list>div{min-height:45px;padding:7px 20px;display:grid;grid-template-columns:130px 110px 120px 1fr;gap:10px;align-items:center;border-bottom:1px solid #edf0f2}.history-list span,.history-list small,.history-list em{font-size:9px;color:#7d8896;font-style:normal}.history-list b{font-size:10px}.history-list em{text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.age-overview{margin-bottom:14px}.age-stack{height:16px;display:flex;border-radius:4px;overflow:hidden;margin:20px 0}.age-stack i{height:100%;min-width:0}.age-grid{display:grid;grid-template-columns:repeat(5,1fr);gap:9px}.age-grid>div{min-height:112px;border:1px solid #e4e7eb;border-radius:5px;padding:11px;position:relative}.age-grid>div>span{width:8px;height:8px;border-radius:2px;display:block;margin-bottom:9px}.age-grid b,.age-grid strong,.age-grid small{display:block}.age-grid b{font-size:9px;color:#667085}.age-grid strong{font-size:15px;margin:6px 0}.age-grid small{font-size:8px;color:#98a2b3}.age-grid>div>i{display:block;height:4px;background:#edf0f2;border-radius:2px;margin-top:10px;overflow:hidden}.age-grid>div>i em{display:block;height:100%}.old-files{padding:0;overflow:hidden}.old-files>.panel-heading{padding:16px 18px;border-bottom:1px solid #e4e7eb}.old-file-rows{display:grid}.old-file-rows>div:not(.no-matches){height:58px;padding:7px 18px;display:grid;grid-template-columns:22px minmax(260px,1fr) 100px 70px 30px;gap:9px;align-items:center;border-bottom:1px solid #edf0f2;color:#a66c09}.old-file-rows>div>div{min-width:0}.old-file-rows b,.old-file-rows span{display:block}.old-file-rows b{font-size:10px;color:#273443}.old-file-rows span{font-size:8px;color:#98a2b3;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.old-file-rows strong{font-size:10px;color:#344054}.old-file-rows em{font-size:9px;color:#c94331;font-style:normal}@media(max-width:1050px){.analysis-toolbar{align-items:flex-start;flex-direction:column}.duplicate-controls{width:100%;flex-wrap:wrap}.analysis-metrics{grid-template-columns:1fr 1fr}.analysis-metrics>div:nth-child(2){border-right:0}.analysis-metrics>div:nth-child(-n+2){border-bottom:1px solid #3a4652}.age-grid{grid-template-columns:repeat(3,1fr)}}@media(max-width:800px){.app-shell.collapsed{display:block}.sidebar.collapsed{width:100%}.collapse-button{display:none}.theme-popover,.sidebar.collapsed .theme-popover{left:14px;right:14px;bottom:14px;width:auto}.analysis-tabs{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;padding:10px}.analysis-toolbar{gap:12px}.duplicate-controls .button{flex:1}.age-grid{grid-template-columns:1fr 1fr}.history-list>div{grid-template-columns:1fr 1fr}.history-list em{grid-column:1 / -1;text-align:left}.old-file-rows>div:not(.no-matches){height:auto;grid-template-columns:20px 1fr 70px;padding:10px}.old-file-rows em{grid-column:2}.old-file-rows button{grid-column:3;grid-row:1}.duplicate-paths{margin-left:0}}
@@ -3775,7 +4338,13 @@ watch(page, (p) => {
 .settings-backdrop{position:fixed;inset:0;background:#10182852;z-index:40;display:flex;justify-content:flex-end;backdrop-filter:blur(2px)}.settings-drawer{width:min(460px,100%);height:100%;overflow:auto;background:#fff;color:#273443;border-left:1px solid #dfe3e8;box-shadow:-18px 0 50px #1018282b;padding:24px}.settings-head{display:flex;align-items:flex-start;justify-content:space-between}.settings-head h2{margin:4px 0 0}.settings-tabs{display:flex;flex-wrap:wrap;gap:8px;background:transparent;border-radius:0;padding:0;margin:18px 0 16px}.settings-tabs button{height:38px;border:0;border-radius:4px;background:transparent;color:#667085;display:flex;align-items:center;justify-content:center;gap:8px;font-weight:650}.settings-tabs button.active{background:#fff;color:var(--accent-ink);box-shadow:0 2px 8px #10182814}.settings-content{display:grid;gap:0}.setting-section{padding:18px 0;border-bottom:1px solid #eaecf0}.setting-section:first-child{padding-top:4px}.setting-title{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:13px}.setting-title b,.setting-title small{display:block}.setting-title b{font-size:var(--ui-body-font)}.setting-title small{margin-top:4px;color:#7d8896}.setting-title>span{color:var(--accent-ink);font-size:var(--ui-small-font);white-space:nowrap}.settings-theme-options{grid-template-columns:1fr 1fr}.settings-theme-options button{height:56px}.preference-segments{display:flex;flex-wrap:wrap;gap:8px;background:transparent;border-radius:0;padding:0}.preference-segments button{height:36px;border:0;border-radius:4px;background:transparent;color:#667085;font-weight:600}.preference-segments button.active{background:#fff;color:var(--accent-ink);box-shadow:0 2px 7px #10182814}.icon-size-preview{width:36px;height:36px;border-radius:5px;background:var(--accent-soft);display:grid;place-items:center;color:var(--accent-ink)}.settings-footnote{display:flex;align-items:center;gap:8px;color:#4d7f6d;margin:16px 0 0!important}
 .about-product{display:flex;align-items:center;gap:15px;padding:6px 0 20px;border-bottom:1px solid #eaecf0}.about-mark{width:58px;height:58px;flex:none;border-radius:8px;background:var(--accent-gradient);color:var(--accent-contrast);display:grid;place-items:center;box-shadow:0 8px 20px color-mix(in srgb,var(--accent) 25%,transparent)}.about-product h3{margin:0 0 4px}.about-product p{margin:0 0 8px!important;color:#667085}.about-product b{font-size:var(--ui-small-font);color:var(--accent-ink);background:var(--accent-soft);padding:3px 7px;border-radius:3px}.about-section{padding:19px 0;border-bottom:1px solid #eaecf0}.about-section h4{margin:0 0 10px;font-size:var(--ui-body-font)}.about-section dl{margin:0}.about-section dl>div{min-height:34px;display:flex;justify-content:space-between;gap:16px;align-items:center}.about-section dt{color:#667085}.about-section dd{margin:0;text-align:right;color:#273443;font-weight:600}.about-safety{display:flex;align-items:flex-start;gap:11px;margin-top:20px;padding:14px;background:#effaf6;border:1px solid #ccecdf;border-radius:6px;color:#087355}.about-safety p{margin:4px 0 0!important;line-height:1.55;color:#397b69}
 
-.settings-drawer{width:min(540px,100%)}.settings-tabs{display:flex;flex-wrap:wrap;gap:8px}.exclusion-list{display:grid;border:1px solid #e4e7eb;border-radius:5px;overflow:hidden}.exclusion-list>div{min-height:38px;padding:6px 9px;display:grid;grid-template-columns:17px minmax(0,1fr) 28px;gap:8px;align-items:center;border-bottom:1px solid #edf0f2;color:#667085}.exclusion-list>div:last-child{border:0}.exclusion-list span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#344054}.exclusion-list button,.setting-path button{border:0;background:transparent;color:#98a2b3;display:grid;place-items:center}.setting-empty{margin:0!important;padding:16px;border:1px dashed #d0d5dd;border-radius:5px;text-align:center;color:#98a2b3}.setting-path{min-height:40px;padding:7px 10px;border:1px solid #d7dce2;border-radius:5px;display:grid;grid-template-columns:minmax(0,1fr) 28px;align-items:center}.setting-path span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#475467}.toggle-switch{width:42px;height:24px;border:0;border-radius:12px;background:#d0d5dd;padding:3px;transition:background .16s}.toggle-switch i{display:block;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #10182833;transition:transform .16s}.toggle-switch.active{background:var(--accent)}.toggle-switch.active i{transform:translateX(18px)}.setting-action-row{display:flex;align-items:center;justify-content:space-between;gap:12px}.setting-action-row>span{color:#7d8896}.setting-action-row>span.success{color:#218b68}.setting-action-row>span.update{color:#c94331;font-weight:650}.system-actions>div{min-height:65px;display:flex;align-items:center;justify-content:space-between;gap:15px;border-bottom:1px solid #edf0f2}.system-actions>div:last-child{border:0}.system-actions b,.system-actions small{display:block}.system-actions small{color:#7d8896;margin-top:4px}.dialog-icon.history{background:#fff0f0;color:#c94331}
+.settings-drawer{width:min(540px,100%)}.settings-tabs{display:flex;flex-wrap:wrap;gap:8px}.exclusion-list{display:grid;border:1px solid #e4e7eb;border-radius:5px;overflow:hidden}.exclusion-list>div{min-height:38px;padding:6px 9px;display:grid;grid-template-columns:17px minmax(0,1fr) 28px;gap:8px;align-items:center;border-bottom:1px solid #edf0f2;color:#667085}.exclusion-list>div:last-child{border:0}.exclusion-list span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#344054}.exclusion-list button,.setting-path button{border:0;background:transparent;color:#98a2b3;display:grid;place-items:center}.setting-empty{margin:0!important;padding:16px;border:1px dashed #d0d5dd;border-radius:5px;text-align:center;color:#98a2b3}.setting-path{min-height:40px;padding:7px 10px;border:1px solid #d7dce2;border-radius:5px;display:grid;grid-template-columns:minmax(0,1fr) 28px;align-items:center}.setting-path span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:#475467}.toggle-switch{width:42px;height:24px;border:0;border-radius:12px;background:#d0d5dd;padding:3px;transition:background .16s}.toggle-switch i{display:block;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #10182833;transition:transform .16s}.toggle-switch.active{background:var(--accent)}.toggle-switch.active i{transform:translateX(18px)}.setting-action-row{display:flex;align-items:center;justify-content:space-between;gap:12px}
+/* 回收站这一行：占用信息 + 三个按钮。窄时整体换行，按钮保持成组右对齐 */
+/* 回收站设置区：占用并入标题说明，按钮三等分占一行 */
+.recycle-settings-row{display:grid!important;grid-template-columns:1fr;gap:0;align-items:center;margin-top:10px}
+.recycle-usage{color:#1d2939;font-weight:650}
+.recycle-settings-actions{display:grid!important;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin:0!important;width:100%}
+.recycle-settings-actions .button{width:100%;justify-content:center}.setting-action-row>span{color:#7d8896}.setting-action-row>span.success{color:#218b68}.setting-action-row>span.update{color:#c94331;font-weight:650}.system-actions>div{min-height:65px;display:flex;align-items:center;justify-content:space-between;gap:15px;border-bottom:1px solid #edf0f2}.system-actions>div:last-child{border:0}.system-actions b,.system-actions small{display:block}.system-actions small{color:#7d8896;margin-top:4px}.dialog-icon.history{background:#fff0f0;color:#c94331}
 
 :root[data-density="compact"] .main-nav button{height:36px}:root[data-density="compact"] .drive-button{padding-top:7px;padding-bottom:7px}:root[data-density="compact"] td{height:46px}:root[data-density="compact"] .result-toolbar{height:52px}:root[data-density="compact"] .cleanup-row{min-height:72px}:root[data-density="compact"] .folder-analysis-row{min-height:74px}:root[data-density="compact"] .old-file-rows>div:not(.no-matches){height:52px}
 :root[data-density="comfortable"] .main-nav button{height:44px}:root[data-density="comfortable"] .drive-button{padding-top:11px;padding-bottom:11px}:root[data-density="comfortable"] td{height:58px}:root[data-density="comfortable"] .result-toolbar{height:64px}:root[data-density="comfortable"] .cleanup-row{min-height:92px}:root[data-density="comfortable"] .folder-analysis-row{min-height:96px}:root[data-density="comfortable"] .old-file-rows>div:not(.no-matches){height:64px}
@@ -3825,8 +4394,58 @@ watch(page, (p) => {
 .cleanup-progress{margin:2px 0 12px;display:grid;gap:6px}
 .cleanup-progress-info{display:flex;align-items:center;gap:6px;font-size:12px;color:#344054}
 .cleanup-progress-info b{color:#c94331}
+.cleanup-cancel{margin-left:auto;flex:none;color:#b42318}
 .cleanup-progress-bar{height:6px;border-radius:4px;background:#e4e7eb;overflow:hidden}
 .cleanup-progress-bar i{display:block;height:100%;border-radius:4px;background:linear-gradient(90deg,#3b82f6,#2dd4bf);transition:width .3s ease}
+/* 百分比不可计算时用不确定态，不伪造具体进度 */
+.cleanup-progress-bar.unknown i{width:34%;animation:cleanupIndet 1.2s ease-in-out infinite}
+@keyframes cleanupIndet{0%{margin-left:-34%}100%{margin-left:100%}}
+.cleanup-progress-path{display:flex;gap:10px;font-size:11px;color:#667085;min-width:0}
+.cleanup-progress-path span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cleanup-progress-path span:first-child{flex:none;color:#475467}
+.disposition-tag{font-style:normal;font-size:11px;padding:1px 6px;border-radius:6px;margin-left:6px;white-space:nowrap}
+.disposition-tag.permanent{background:#fdecea;color:#b42318;border:1px solid #f7c6c0}
+.disposition-tag.recycle{background:#eef4ff;color:#1d4ed8;border:1px solid #c7d9fe}
+.disposition-tag.pending{background:#fff7e6;color:#b54708;border:1px solid #fddcb5}
+.receipt-pending-note{font-size:10px;color:#98a2b3}
+.delete-mode{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:12px 0 4px}
+.mode-option{display:flex;align-items:flex-start;gap:8px;padding:10px 12px;border:1px solid #d7dce2;border-radius:6px;background:#fff;font-size:10px;color:#344054;cursor:pointer}
+.mode-option.active{border-color:#c94331;background:#fef7f6}
+.mode-option input{margin-top:2px;flex:none}
+.mode-option b{display:block;font-size:11px;margin-bottom:2px}
+.mode-option small{display:block;font-size:9px;color:#8a94a3}
+.mode-option.active small{color:#b42318}
+.pending-bar{margin-bottom:14px;padding:12px 16px;border-radius:6px;background:#fff;border:1px solid #f2b4a9;border-left:3px solid #c94331;display:grid;grid-template-columns:1fr auto;gap:10px 16px;align-items:center}
+.pending-info{display:flex;align-items:center;gap:10px;font-size:11px;color:#344054}
+.pending-info b{color:#c94331}
+.pending-actions{display:flex;gap:8px}
+.pending-track{grid-column:1/-1;height:4px;border-radius:2px;background:#edf0f2;overflow:hidden}
+.pending-track i{display:block;height:100%;background:#c94331;transition:width 1s linear}
+/* 删除进行中的进度条（页面主体，非对话框内） */
+.delete-bar{margin-bottom:14px;padding:12px 16px;border-radius:6px;background:#fff;border:1px solid #e4e7eb;border-left:3px solid #c94331;display:grid;gap:9px}
+.delete-bar-head{display:flex;align-items:center;gap:9px;font-size:11px;color:#344054}
+.delete-bar-head b{margin-left:auto;font-size:13px;color:#c94331}
+.delete-bar-track{height:6px;border-radius:3px;background:#edf0f2;overflow:hidden}
+.delete-bar-track i{display:block;height:100%;border-radius:3px;background:linear-gradient(90deg,#e8583e,#d94c34);transition:width .3s ease}
+.delete-bar-track.unknown i{width:34%;animation:cleanupIndet 1.2s ease-in-out infinite}
+.delete-bar-foot{display:flex;gap:10px;min-width:0;font-size:10px;color:#667085}
+.delete-bar-foot span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.delete-bar-foot span:first-child{flex:none;color:#475467}
+.receipt-dialog{width:min(620px,100%);max-height:82vh;display:flex;flex-direction:column}
+.receipt-actions{display:flex;justify-content:flex-end}
+.receipt-list{overflow:auto;margin-top:8px;border:1px solid #e4e7eb;border-radius:6px}
+.receipt-row{border-bottom:1px solid #edf0f2}
+.receipt-row:last-child{border-bottom:0}
+.receipt-head{width:100%;border:0;background:transparent;display:flex;gap:10px;align-items:center;padding:10px 12px;font-size:10px;color:#475467;text-align:left}
+.receipt-head:hover{background:#fafbfc}
+.receipt-time{color:#667085;width:132px;flex:none}
+.receipt-drive{font-weight:600;width:30px;flex:none}
+.receipt-perm{color:#b42318}
+.receipt-recy{color:#1d4ed8}
+.receipt-items{padding:0 12px 10px}
+.receipt-item{display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:center;font-size:9px;color:#667085;padding:3px 0}
+.receipt-item span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.text-danger{color:#c94331;font-weight:600}
 .message-log-list{max-height:320px; overflow:auto; display:grid; gap:8px; margin:12px 0 16px}
 .message-log-row{border:1px solid #e4e7eb; border-radius:6px; padding:10px 12px; background:#fafbfc}
 .message-log-row.error{border-color:#ffcaca; background:#fff7f7}
@@ -3855,7 +4474,7 @@ watch(page, (p) => {
 .duplicate-group-foot{grid-column:1/-1;display:flex;gap:10px;padding:4px 0 2px}
 @media(max-width:980px){.diff-grid{grid-template-columns:1fr}}
 
-.attribution-panel{margin-top:14px}
+.attribution-panel{margin-top:14px;margin-bottom:14px}
 .attr-region-bars{display:grid;gap:8px}
 .attr-region-row{display:grid;grid-template-columns:10px minmax(0,1fr) auto;gap:10px;align-items:center;width:100%;border:1px solid #eef0f3;background:#fff;border-radius:8px;padding:10px 12px;text-align:left;cursor:pointer}
 .attr-region-row.static{cursor:default;border:0;padding:0;background:transparent}
@@ -4779,6 +5398,9 @@ html[data-border-level="hard"] .duplicate-results.panel{
   background:linear-gradient(135deg, color-mix(in srgb,var(--accent-soft) 55%, #fff), #fff)!important;
   color:#1d2939!important;
   border:1px solid var(--u1-border, #e4e7eb)!important;
+  /* 左列收窄：给右侧 6 个指标留出一行放下的宽度 */
+  grid-template-columns:minmax(132px,.5fr) 2.4fr!important;
+  gap:16px!important;
 }
 .cleanup-hero strong,
 .cleanup-hero b,
@@ -4792,15 +5414,24 @@ html[data-border-level="hard"] .duplicate-results.panel{
   color:#667085!important;
 }
 .cleanup-breakdown{
-  grid-template-columns:repeat(5,minmax(0,1fr))!important;
+  /* 实际有 6 项：可处理合计 / 开发 / 工具AI / 应用缓存 / 永久删除 / 移入回收站。
+     写成 5 列会让最后一项换行，看起来像"多做了一行"。 */
+  grid-template-columns:repeat(6,minmax(0,1fr))!important;
   border-left:1px solid #e4e7eb!important;
 }
 .cleanup-breakdown>div{
   border-right:1px solid #eef0f2!important;
-  padding:8px 12px!important;
+  padding:8px 10px!important;
 }
 .cleanup-breakdown>div:last-child{border-right:0!important}
 .cleanup-breakdown span{color:#667085!important;font-size:11px!important}
+/* 窄窗口必须让位：上面的 !important 会盖掉基础媒体查询，
+   不补这一段会让六项指标挤在 2.4fr 里溢出 */
+@media (max-width:1050px){
+  .cleanup-hero{grid-template-columns:1fr!important;gap:14px!important}
+  .cleanup-breakdown{grid-template-columns:repeat(3,minmax(0,1fr))!important;border-left:0!important;border-top:1px solid #e4e7eb!important}
+  .cleanup-breakdown>div:nth-child(3n){border-right:0!important}
+}
 .cleanup-breakdown b{color:#1d2939!important;font-size:14px!important}
 .cleanup-copy,
 .cleanup-copy b,
@@ -4952,7 +5583,7 @@ html[data-border-level="hard"] .duplicate-results.panel{
 .duplicate-path-row,
 .duplicate-paths>div.duplicate-path-row{
   display:grid!important;
-  grid-template-columns:22px 18px minmax(0,1fr) auto 32px!important;
+  grid-template-columns:22px 18px minmax(0,1fr) auto auto 32px!important;
   gap:8px!important;
   align-items:center!important;
   padding:8px 10px!important;
@@ -4981,6 +5612,18 @@ html[data-border-level="hard"] .duplicate-results.panel{
   font-style:normal!important;
 }
 .keep-tag-space{width:1px;height:1px}
+.keep-strategy{display:flex;gap:4px}
+.keep-chip{height:26px;padding:0 8px;border:1px solid #d7dce2;background:#fff;border-radius:13px;font-size:10px;color:#667085}
+.keep-chip.active{background:#e8583e;border-color:#e8583e;color:#fff}
+.dup-meta{font-style:normal;font-size:9px;color:#98a2b3;white-space:nowrap;flex:none}
+.rebuild-evidence{margin:4px 0 2px}
+.rebuild-evidence summary{font-size:9px;color:#3475b8;cursor:pointer;list-style:none}
+.rebuild-evidence summary::-webkit-details-marker{display:none}
+.rebuild-evidence summary::before{content:"▸ ";color:#98a2b3}
+.rebuild-evidence[open] summary::before{content:"▾ "}
+.rebuild-evidence ul{margin:4px 0;padding-left:15px;font-size:9px;color:#667085;line-height:1.7}
+.rebuild-command{font-size:9px;color:#667085;margin:2px 0}
+.rebuild-command code{background:#f4f6f8;padding:1px 4px;border-radius:3px;color:#344054;font-size:9px}
 .duplicate-group-foot{
   display:flex!important;
   flex-wrap:wrap!important;

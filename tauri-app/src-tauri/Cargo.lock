@@ -632,7 +632,7 @@ dependencies = [
 
 [[package]]
 name = "disk-analyzer"
-version = "6.3.1"
+version = "6.4.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -650,6 +650,8 @@ dependencies = [
  "trash",
  "ureq",
  "walkdir",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
  "windows-sys 0.59.0",
  "winreg",
 ]

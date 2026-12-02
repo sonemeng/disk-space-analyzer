@@ -1,6 +1,6 @@
 [package]
 name = "disk-analyzer"
-version = "6.3.1"
+version = "6.4.0"
 description = "Modern disk space analyzer with Vue 3 UI"
 authors = ["songmeng <songmeng@hotmail.com>"]
 license = "MIT"
@@ -15,7 +15,7 @@ sha2 = "0.10"
 walkdir = "2.5"
 trash = "5.2"
 chrono = "0.4"
-windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Threading", "Win32_System_ProcessStatus"] }
 base64 = "0.22"
 img_hash = "3.2"
 image = { version = "0.23.14", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
@@ -26,6 +26,16 @@ ureq = { version = "2.12", default-features = false, features = ["json", "tls"] 
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+# IFileOperation 批量删除引擎（永久删除 / 回收站），提供逐项进度回调。
+# 固定 0.61 以复用依赖树中已有的 windows 0.61.3，避免引入重复版本的完整编译。
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+] }
+# `#[implement]` 展开后按裸名引用 windows_core，必须作为直接依赖引入。
+windows-core = "0.61"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

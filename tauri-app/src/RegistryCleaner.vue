@@ -293,7 +293,7 @@ watch(scanMode, mode => {
     if (!expertGateAck.value || needsFullBackup.value) {
       showExpertGate.value = true
     }
-    notice.value = '已切换专家模式：含服务/驱动只读、文件关联与 SharedDLL 极严格策略。首次使用需确认门闩并建议完整备份。'
+    notice.value = '已切换专家模式：含服务/驱动只读、文件关联与 SharedDLL 极严格策略。'
   } else if (mode === 'advanced') {
     selectedCategories.value = CATEGORY_OPTIONS.value.map(item => item.id)
     notice.value = '已切换进阶模式：默认全部分类；HKLM/COM/SharedDLL 等。高风险橙色，默认不勾选，可手动勾选并二次确认。'
@@ -312,7 +312,7 @@ function acknowledgeExpertGate(withBackup: boolean) {
   if (withBackup) void createFullBackup(false)
   notice.value = withBackup
     ? '专家门闩已确认，并开始完整备份。备份完成后再扫描更安全。'
-    : '专家门闩已确认。仍强烈建议先完整备份再扫描/修复。'
+    : '专家门闩已确认/修复。'
 }
 
 function pushRepairLog(entry: Omit<RepairLogEntry, 'id' | 'at'>) {
@@ -679,7 +679,7 @@ function loadRememberedExternalBackups(): RegistryBackupInfo[] {
   }
 }
 
-/** 重装软件后：手动选择以前的备份文件夹，加入列表并可用于恢复 */
+/** 重装软件后选择以前的备份文件夹 */
 async function importExistingBackup() {
   showBackupMenu.value = false
   error.value = ''
@@ -813,7 +813,7 @@ onBeforeUnmount(() => {
       <div>
         <span class="panel-kicker">注册表 · 可点分类看明细 · 备份可恢复</span>
         <h2>注册表健康检查</h2>
-        <p>铁证路径失效才报项。可按用户范围与分类扫描；首次或久未备份时建议先完整备份。</p>
+        <p>仅报路径确实失效的项。</p>
       </div>
       <button class="button primary" :disabled="scanning || repairing || !canScan" @click="scanRegistry()">
         <LoaderCircle v-if="scanning" :size="16" class="spin" />
@@ -826,7 +826,7 @@ onBeforeUnmount(() => {
       <div class="backup-prompt-copy">
         <ArchiveRestore :size="22" />
         <div>
-          <b>建议先完整备份注册表</b>
+          <b>先完整备份</b>
           <small>首次使用，或距离上次完整备份已超过约半年（上次：{{ lastFullBackupLabel }}）。备份后可在下方一键恢复。</small>
         </div>
       </div>
@@ -851,7 +851,7 @@ onBeforeUnmount(() => {
           <span>用户范围</span>
           <select v-model="userScope" :disabled="scanning">
             <option value="current">当前用户</option>
-            <option value="all">所有用户（建议管理员）</option>
+            <option value="all">所有用户</option>
           </select>
         </label>
         <div class="field category-field">
@@ -938,7 +938,7 @@ onBeforeUnmount(() => {
       <section class="registry-page registry-metrics">
         <div><small>已检查键</small><b>{{ report.scannedKeys }}</b><span>{{ report.elapsedMs }} ms · {{ report.userScope === 'all' ? '所有用户' : '当前用户' }}</span></div>
         <button type="button" class="metric-btn safe" :class="{ active: activeCategory === null && resultRiskFilter === 'all' }" @click="activeCategory = null; resultRiskFilter = 'all'"><small>可安全修复</small><b>{{ report.fixableCount }}</b><span>点击查看全部</span></button>
-        <div class="review"><small>建议人工复核</small><b>{{ report.reviewCount }}</b><span>不会自动修改</span></div>
+        <div class="review"><small>人工复核</small><b>{{ report.reviewCount }}</b><span>不会自动修改</span></div>
       </section>
 
       <section v-if="report.categories?.length" class="category-cards">
@@ -1027,14 +1027,14 @@ onBeforeUnmount(() => {
           </article>
         </div>
         <div v-else class="registry-page registry-empty"><ShieldCheck :size="42" /><h2>此分类下没有项目</h2><p>可切换其他分类卡片，或调整检查范围后重新扫描。</p></div>
-        <footer><ShieldCheck :size="16" /><span>绿色低风险可默认勾选修复；橙色/系统项需手动勾选并二次确认。备份与恢复见上方面板。</span></footer>
+        <footer><ShieldCheck :size="16" /><span>绿色低风险可默认勾选修复；橙色/系统项单独勾选并二次确认。</span></footer>
       </section>
     </template>
 
     <section v-else class="registry-page registry-welcome panel">
       <div><DatabaseSearch :size="44" /></div>
       <h2>选择范围后开始检查</h2>
-      <p>建议先完整备份。检查结果按分类卡片展示，点击即可查看该类下的具体问题项。</p>
+      <p>按分类卡片展示检查结果。</p>
       <div class="welcome-actions">
         <button class="button secondary" :disabled="backingUp" @click="createFullBackup(false)"><ArchiveRestore :size="16" /> 先备份</button>
         <button class="button primary" :disabled="!canScan" @click="scanRegistry()"><DatabaseSearch :size="17" /> 开始检查</button>
@@ -1045,7 +1045,7 @@ onBeforeUnmount(() => {
       <section class="repair-dialog" role="dialog" aria-modal="true" aria-label="专家模式门闩">
         <span class="restore-icon"><AlertTriangle :size="27" /></span>
         <h2>进入专家模式前请确认</h2>
-        <p>专家模式会扫描服务/驱动（只读）及更多系统项。SharedDLL 等极高风险删除需确认词。建议先完整备份；未备份时不建议扫描后直接修复。</p>
+        <p>专家模式扫描服务/驱动（只读）与更多系统项；极高风险删除需确认词。</p>
         <ul class="high-risk-list">
           <li>服务 / 驱动：只读，不会删除</li>
           <li>文件关联 / COM / HKLM：可修项默认不勾选</li>

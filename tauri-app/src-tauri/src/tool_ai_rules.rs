@@ -77,7 +77,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "tool-npm-cache",
         title: "npm 缓存",
-        note: "包管理器缓存，可重建；默认不勾选，移入回收站可还原。",
+        note: "包管理器缓存，可重建；默认不勾选。",
         layer: "B",
         tier: DiscoveryTier::RebuildIntent,
         kind: RuleKind::LocalRel(&["npm-cache"]),
@@ -162,7 +162,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "agent-dot-homes",
         title: "AI/Agent 用户目录",
-        note: "用户主目录下 AI 工具配置/缓存/索引；可能含密钥，需强确认。",
+        note: "用户主目录下 AI 工具配置/缓存/索引；可能含密钥，",
         layer: "C",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[
@@ -179,7 +179,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "agent-appdata-homes",
         title: "AI/Agent 应用数据",
-        note: "AppData 下 AI 工具整目录；可能含登录态，需强确认。",
+        note: "AppData 下 AI 工具整目录；可能含登录态，",
         layer: "C",
         tier: DiscoveryTier::Review,
         kind: RuleKind::RoamingRel(&[
@@ -193,7 +193,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "agent-local-homes",
         title: "AI/Agent 本地数据",
-        note: "LocalAppData 下 AI 工具目录；需强确认。",
+        note: "LocalAppData 下 AI 工具目录",
         layer: "C",
         tier: DiscoveryTier::Review,
         kind: RuleKind::LocalRel(&[
@@ -207,7 +207,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-ollama-models",
         title: "Ollama 模型",
-        note: "关联 Ollama · 本地模型权重；需强确认。",
+        note: "关联 Ollama · 本地模型权重",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::EnvRoot(&["OLLAMA_MODELS"]),
@@ -215,7 +215,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-ollama-home",
         title: "Ollama 数据目录",
-        note: "关联 Ollama · .ollama（models/blobs）；需强确认。",
+        note: "关联 Ollama · .ollama（models/blobs）",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[".ollama"]),
@@ -223,7 +223,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-hf-hub",
         title: "Hugging Face Hub",
-        note: "关联 Hugging Face · 模型/数据集缓存；需强确认。",
+        note: "关联 Hugging Face · 模型/数据集缓存",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::EnvRoot(&["HF_HOME", "HUGGINGFACE_HUB_CACHE", "TRANSFORMERS_CACHE", "DIFFUSERS_CACHE"]),
@@ -231,7 +231,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-hf-default",
         title: "Hugging Face 默认缓存",
-        note: "关联 Hugging Face · .cache\\huggingface；需强确认。",
+        note: "关联 Hugging Face · .cache\\huggingface",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[".cache\\huggingface"]),
@@ -239,7 +239,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-torch-hub",
         title: "Torch hub 缓存",
-        note: "关联 PyTorch · hub 缓存；需强确认。",
+        note: "关联 PyTorch · hub 缓存",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[".cache\\torch"]),
@@ -247,7 +247,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-lmstudio",
         title: "LM Studio 模型/数据",
-        note: "关联 LM Studio · 模型与本地数据；需强确认。",
+        note: "关联 LM Studio · 模型与本地数据",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[".cache\\lm-studio", ".lmstudio"]),
@@ -255,7 +255,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-lmstudio-appdata",
         title: "LM Studio 应用数据",
-        note: "关联 LM Studio · AppData；需强确认。",
+        note: "关联 LM Studio · AppData",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::RoamingRel(&["LM Studio", "lm-studio"]),
@@ -263,7 +263,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-jan",
         title: "Jan 本地数据",
-        note: "关联 Jan · 本地模型/应用数据；需强确认。",
+        note: "关联 Jan · 本地模型/应用数据",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&["jan", ".jan"]),
@@ -271,7 +271,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-gpt4all",
         title: "GPT4All 模型",
-        note: "关联 GPT4All · 本地模型；需强确认。",
+        note: "关联 GPT4All · 本地模型",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[".nomic.ai", "nomic.ai"]),
@@ -279,7 +279,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-anythingllm",
         title: "AnythingLLM 数据",
-        note: "关联 AnythingLLM · 向量/模型数据；需强确认。",
+        note: "关联 AnythingLLM · 向量/模型数据",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::RoamingRel(&["anythingllm-desktop", "AnythingLLM"]),
@@ -287,7 +287,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-localai",
         title: "LocalAI 数据",
-        note: "关联 LocalAI · 本地模型/配置；需强确认。",
+        note: "关联 LocalAI · 本地模型/配置",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[".localai", "localai", ".cache\\localai"]),
@@ -295,7 +295,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-sillytavern",
         title: "SillyTavern 数据",
-        note: "关联 SillyTavern · 角色/缓存数据；需强确认。",
+        note: "关联 SillyTavern · 角色/缓存数据",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&["SillyTavern", ".sillytavern"]),
@@ -303,7 +303,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-kobold",
         title: "KoboldCPP 数据",
-        note: "关联 Kobold · 本地模型相关目录；需强确认。",
+        note: "关联 Kobold · 本地模型相关目录",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&["KoboldCPP", "koboldcpp", ".koboldcpp"]),
@@ -311,7 +311,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-textgen-webui",
         title: "text-generation-webui",
-        note: "关联 oobabooga · 模型/输出目录；需强确认。",
+        note: "关联 oobabooga · 模型/输出目录",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[
@@ -322,7 +322,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-comfyui",
         title: "ComfyUI 模型/输出",
-        note: "关联 ComfyUI · models/output 常见位置；需强确认。",
+        note: "关联 ComfyUI · models/output 常见位置",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[
@@ -334,7 +334,7 @@ const RULES: &[RuleDef] = &[
     RuleDef {
         rule_id: "ai-sd-webui",
         title: "Stable Diffusion WebUI",
-        note: "关联 A1111 WebUI · models/outputs；需强确认。",
+        note: "关联 A1111 WebUI · models/outputs",
         layer: "D",
         tier: DiscoveryTier::Review,
         kind: RuleKind::ProfileRel(&[
@@ -481,7 +481,7 @@ fn push_candidate(
     let cleanable = rule.tier.is_cleanable();
     let requires_strong_confirm = rule.tier.requires_strong_confirm();
     let tier_label = if requires_strong_confirm {
-        "模型/高成本 · 需强确认"
+        "模型/高成本 · "
     } else {
         "可清理 · 默认不勾选"
     };
