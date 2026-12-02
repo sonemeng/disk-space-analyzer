@@ -168,7 +168,7 @@ fn query_holders(path: &Path) -> Option<(String, u32)> {
             }
         }
 
-        RmEndSession(session);
+        let _ = RmEndSession(session);
         result
     }
 }

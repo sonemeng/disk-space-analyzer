@@ -584,11 +584,6 @@ where
             aborted = true;
             break;
         }
-        let is_dir = std::fs::symlink_metadata(root)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-
-
         // 不用 contents_first：它要把整棵子树缓存下来才能保证后序输出，
         // 2 万文件的单目录会因此吃掉几十 MB。改为前序遍历 + 记录目录，
         // 遍历结束后逆序删目录（深度优先的逆序正好是「先子后父」）。
@@ -760,7 +755,9 @@ fn count_files_under(items: &[(PathBuf, u64)]) -> u64 {
 }
 
 /// 句柄关闭即删除。批量持有一批文件句柄再统一释放，让内核把 I/O 重叠起来。
-struct DeleteOnClose(std::fs::File);
+///
+/// 字段本身不会被读取：持有它就是全部意义，`Drop` 时关闭句柄才触发删除。
+struct DeleteOnClose(#[allow(dead_code)] std::fs::File);
 
 // Win32 常量（避免为一个常量引入额外的 windows feature）
 const DELETE_ACCESS: u32 = 0x0001_0000;
@@ -873,7 +870,7 @@ fn run_engine_benchmark(sample_dir: &Path) -> Option<DeleteEngine> {
         return None;
     }
     let payload = vec![b'x'; 512];
-    let mut make = |tag: &str| -> Option<Vec<(PathBuf, u64)>> {
+    let make = |tag: &str| -> Option<Vec<(PathBuf, u64)>> {
         let dir = base.join(tag);
         std::fs::create_dir_all(&dir).ok()?;
         let mut out = Vec::with_capacity(N);
@@ -1888,8 +1885,7 @@ mod tests {
         }
 
         let (cpu_before, cpu_after) = unsafe {
-            let mut c: [windows_sys::Win32::Foundation::FILETIME; 4] =
-                unsafe { std::mem::zeroed() };
+            let mut c: [windows_sys::Win32::Foundation::FILETIME; 4] = std::mem::zeroed();
             let _ = GetProcessTimes(
                 GetCurrentProcess(),
                 &mut c[0],
@@ -1917,8 +1913,7 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(120));
 
         let cpu_ms = unsafe {
-            let mut c: [windows_sys::Win32::Foundation::FILETIME; 4] =
-                unsafe { std::mem::zeroed() };
+            let mut c: [windows_sys::Win32::Foundation::FILETIME; 4] = std::mem::zeroed();
             let _ = GetProcessTimes(
                 GetCurrentProcess(),
                 &mut c[0],

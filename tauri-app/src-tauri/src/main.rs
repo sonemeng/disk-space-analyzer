@@ -3483,7 +3483,6 @@ mod tests {
         assert!(has_desktop, "C: roots should include user Desktop when present");
     }
 
-    #[test]
     /// 清理分析（「检索」）各阶段耗时：分类、可删判定分别占多少。
     #[test]
     #[ignore]
@@ -3517,6 +3516,8 @@ mod tests {
         eprintln!("[ana] analyze full 总计 {}ms", t.elapsed().as_millis());
     }
 
+    /// 本机桌面上的 node_modules 是否被识别为开发可重建项。
+    #[test]
     fn developer_cleanup_finds_desktop_node_modules_on_this_machine() {
         let defs = developer_cleanup_definitions("C:", &[]);
         let dev: Vec<_> = defs.iter().filter(|d| d.category == "developer").collect();

@@ -225,8 +225,8 @@ C:\...\old\dump.bin                     权限不足
 | 步 | 内容 | 产出 | 风险 |
 |----|------|------|------|
 | 1 | 纯函数与格式化工具（`formatSize` / `formatCount`） | ✅ `src/lib/format.ts` | 已完成，含回归基线 |
-| 2 | 类型定义集中 | `types/index.ts` | 低 |
-| 3 | 系统工具页（已独立成 `tools-shell`，边界清楚） | `views/ToolsView.vue` | 低 |
+| 2 | 类型定义集中 | ~~跳过~~ | 实测跨文件同名 interface 只有 1 个（且语义不同），收益近零 |
+| 3 | 系统工具页 | 进行中：自包含面板逐个抽成组件 | 低 |
 | 4 | 设置抽屉 | `components/SettingsDrawer.vue` | 中，状态多但内聚 |
 | 5 | 清理中心 | `views/CleanupView.vue` | 中高，与删除链路耦合 |
 | 6 | 概览页 | `views/OverviewView.vue` | 中 |
@@ -293,3 +293,14 @@ orphan 0 / broken 0
 表示「就绪 / 正在运行 / 已禁用 / 从未运行 / 没有下一次 / 被终止」这类**正常状态**。
 本机实测：只看 `!= 0` 得到 110 条，排除状态码后是 **14 条**真实失败。
 判定集中在 `is_real_failure()`，配单测固定边界。
+
+### 拆分进度（逐步记录）
+
+| 步 | 内容 | 结果 |
+|----|------|------|
+| 1 | 格式化函数 | `src/lib/format.ts` + `scripts/format-check.mjs` 基线；App.vue 6673 → 6664 |
+| 2 | 类型集中 | **跳过**：跨文件同名 interface 仅 `ScanResult` 一个且语义不同，集中化只是搬运 |
+| 3 | 系统工具页面板 | `TaskSchedulerPanel.vue`、`SystemReservedPanel.vue`、`TreemapChart.vue` 已独立；App.vue → 6596 |
+
+原则：**只抽自包含的块**（状态与命令都属于该块），不做"整页搬迁 + 几十个 props 透传"——
+后者在无法启动 GUI 的环境里改坏了也发现不了。
