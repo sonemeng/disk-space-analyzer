@@ -41,10 +41,10 @@ pub struct ToolAiHit {
     pub path: PathBuf,
     pub size: u64,
     pub file_count: u64,
-    pub tier: DiscoveryTier,
-    pub layer: &'static str,
-    /// 是否允许移入回收站
-    pub cleanable: bool,
+    // 曾经这里还有 tier / layer / cleanable 三个字段，从未被任何代码读取。
+    // cleanable 尤其是个陷阱：字段写着"是否允许移入回收站"，真正生效的却是
+    // revalidate_cleanable() 里按 tier 重新判定——两者可能漂移。
+    // 已删除，判定一律走 tier。
     /// 模型等：前端必须二次强确认
     pub requires_strong_confirm: bool,
 }
@@ -53,6 +53,9 @@ struct RuleDef {
     rule_id: &'static str,
     title: &'static str,
     note: &'static str,
+    /// 规则分层标记（A/B/C）。当前没有展示位，保留给后续按层分组；
+    /// 注意它不是 `ToolAiHit` 上那个已删除的副本字段。
+    #[allow(dead_code)]
     layer: &'static str,
     tier: DiscoveryTier,
     /// 相对用户主目录 / LocalAppData / Roaming 的候选
@@ -478,7 +481,6 @@ fn push_candidate(
     if size < MIN_BYTES {
         return;
     }
-    let cleanable = rule.tier.is_cleanable();
     let requires_strong_confirm = rule.tier.requires_strong_confirm();
     let tier_label = if requires_strong_confirm {
         "模型/高成本 · "
@@ -510,9 +512,6 @@ fn push_candidate(
         path,
         size,
         file_count,
-        tier: rule.tier,
-        layer: rule.layer,
-        cleanable,
         requires_strong_confirm,
     });
 }

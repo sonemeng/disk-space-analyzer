@@ -690,7 +690,10 @@ fn category_label(category: &str) -> &'static str {
 }
 
 #[cfg(target_os = "windows")]
-pub use platform::{remove_orphans, restore_from_xml, scan, split_task_path};
+pub use platform::{remove_orphans, scan};
+/// 仅测试与"从备份还原"这类未来入口使用，避免非测试构建报未使用。
+#[cfg(test)]
+pub use platform::{restore_from_xml, split_task_path};
 
 #[cfg(test)]
 mod tests {
