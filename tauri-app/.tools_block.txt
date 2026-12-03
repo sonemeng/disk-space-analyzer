@@ -1,0 +1,196 @@
+      <template v-if="page === 'tools'">
+        <div class="tools-shell">
+          <section class="tools-hero">
+            <div class="tools-hero-icon"><Activity :size="26" /></div>
+            <div class="tools-hero-copy">
+              <span class="panel-kicker">SYSTEM</span>
+              <h2>系统工具</h2>
+              <p>管理开机启动项、排查端口占用、查看系统服务与实时进程。</p>
+            </div>
+            <div class="tools-hero-stats">
+              <div><b>{{ startupItems.length }}</b><span>启动项</span></div>
+              <div><b>{{ services.length }}</b><span>服务</span></div>
+              <div><b>{{ processes.length }}</b><span>进程</span></div>
+            </div>
+          </section>
+
+          <nav class="tools-nav" aria-label="系统工具">
+            <button :class="{ active: toolsTab === 'startup' }" @click="toolsTab = 'startup'; loadStartupItems()"><span class="tools-nav-icon"><Power :size="18" /></span><span class="tools-nav-copy"><b>启动项</b><small>随开机运行的程序</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'ports' }" @click="toolsTab = 'ports'; loadPorts()"><span class="tools-nav-icon"><RadioTower :size="18" /></span><span class="tools-nav-copy"><b>端口占用</b><small>哪些进程占用了端口</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'services' }" @click="toolsTab = 'services'; loadServices()"><span class="tools-nav-icon"><Server :size="18" /></span><span class="tools-nav-copy"><b>系统服务</b><small>实时负载与启停控制</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'processes' }" @click="toolsTab = 'processes'; loadProcesses()"><span class="tools-nav-icon"><AppWindow :size="18" /></span><span class="tools-nav-copy"><b>进程管理</b><small>CPU / 内存实时视图</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'recycle' }" @click="toolsTab = 'recycle'; loadRecycleHealth()"><span class="tools-nav-icon"><ShieldCheck :size="18" /></span><span class="tools-nav-copy"><b>回收站索引</b><small>数据与索引配对检查</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'reserved' }" @click="toolsTab = 'reserved'"><span class="tools-nav-icon"><HardDrive :size="18" /></span><span class="tools-nav-copy"><b>系统占用</b><small>休眠 / 页面文件 / 还原点</small></span><ChevronRight :size="15" /></button>
+            <button :class="{ active: toolsTab === 'tasks' }" @click="toolsTab = 'tasks'"><span class="tools-nav-icon"><CalendarClock :size="18" /></span><span class="tools-nav-copy"><b>计划任务</b><small>按证据分类，只读</small></span><ChevronRight :size="15" /></button>
+
+          </nav>
+
+          <template v-if="toolsTab === 'startup'">
+            <section class="panel">
+              <div class="panel-heading"><div><span class="panel-kicker">开机启动</span><h2>启动项管理</h2></div>
+                <div class="panel-actions">
+                  <button class="button ghost" title="显示 / 隐藏完整路径" @click="toggleShowStartupPaths"><Eye :size="15" /> {{ showStartupPaths ? '隐藏路径' : '显示路径' }}</button>
+                  <button class="button ghost" :disabled="toolsBusy === 'startup'" @click="loadStartupItems()"><RefreshCw :size="15" :class="{ spin: toolsBusy === 'startup' }" /> 刷新</button>
+                </div></div>
+              <div v-if="!startupItems.length" class="empty-state"><LoaderCircle v-if="toolsBusy === 'startup'" :size="26" class="spin" /><p v-else>未检测到启动项，点击右上「刷新」重新枚举。</p></div>
+              <div v-else class="tools-list startup-list">
+                <div v-for="item in startupItems" :key="item.key" class="tools-row" :class="{ off: !item.enabled }">
+                  <span class="tools-row-icon plain"><img v-if="item.icon" :src="item.icon" alt="" /><Power v-else :size="16" /></span>
+                  <div class="tools-row-main">
+                    <b>{{ item.name }}</b>
+                    <small v-if="showStartupPaths" class="mono dim clickable" :title="item.filePath || item.command" @click="openStartupLocation(item)">{{ item.filePath || item.command }}</small>
+                    <small v-else-if="item.command && !item.location.includes('启动文件夹')" class="mono dim" :title="item.command">{{ item.command }}</small>
+                  </div>
+                  <span class="tools-location"><span :class="item.location.includes('启动文件夹') ? 'folder' : 'run'" :title="item.location">{{ shortLocation(item.location) }}</span></span>
+                  <label class="toggle" :title="item.enabled ? '点击禁用' : '点击恢复'">
+                    <input type="checkbox" :checked="item.enabled" :disabled="toolsBusy === item.key" @change="toggleStartupItem(item)" />
+                    <svg viewBox="0 0 60 30" class="tg-svg" :class="{ on: item.enabled }" aria-hidden="true">
+                      <rect class="tg-track" x="0" y="0" width="60" height="30" rx="15" />
+                      <circle class="tg-thumb" cx="15" cy="15" r="13" />
+                      <circle class="tg-hi" cx="13" cy="11" r="4" />
+                    </svg>
+                  </label>
+                </div>
+              </div>
+              <p class="panel-footnote">路径默认折叠显示，点击蓝色小字可打开所在文件夹；「显示路径」开关展示完整路径。禁用会移除注册表值或重命名启动项，备份在应用数据目录可随时恢复。</p>
+            </section>
+          </template>
+
+          <template v-else-if="toolsTab === 'ports'">
+            <section class="panel">
+              <div class="panel-heading"><div><span class="panel-kicker">网络端口</span><h2>端口占用</h2></div>
+                <div class="panel-actions">
+                  <input v-model="portFilter" class="filter-input" placeholder="过滤端口 / 进程 / PID" />
+                  <div class="seg"><button :class="{ active: portFilterProtocol === 'all' }" @click="portFilterProtocol = 'all'">全部协议</button><button :class="{ active: portFilterProtocol === 'TCP' }" @click="portFilterProtocol = 'TCP'">TCP</button><button :class="{ active: portFilterProtocol === 'UDP' }" @click="portFilterProtocol = 'UDP'">UDP</button></div>
+                  <select v-model="portFilterState" class="filter-select">
+                    <option value="all">全部状态</option>
+                    <option v-for="s in PORT_STATES" :key="s" :value="s">{{ s }}</option>
+                  </select>
+                  <button class="button ghost" :disabled="toolsBusy === 'ports'" @click="loadPorts()"><RefreshCw :size="15" :class="{ spin: toolsBusy === 'ports' }" /> 刷新</button>
+                </div></div>
+              <div v-if="!filteredPorts.length" class="empty-state"><p>{{ ports.length ? '没有匹配的端口条目' : '暂无数据，点击「刷新」读取 netstat。' }}</p></div>
+              <div v-else class="tools-list ports-list">
+                <div v-for="p in filteredPorts" :key="`${p.pid}-${p.localAddress}-${p.localPort}-${p.remotePort}-${p.state}`" class="tools-row port-row">
+                  <span class="protocol-badge" :class="p.protocol.toLowerCase()">{{ p.protocol }}</span>
+                  <div class="port-addrs">
+                    <b class="mono">{{ p.localAddress }}:{{ p.localPort }}</b>
+                    <small v-if="p.remotePort && p.remotePort !== '*'" class="mono dim">→ {{ p.remoteAddress }}:{{ p.remotePort }}</small>
+                  </div>
+                  <span class="port-state" :class="p.state === 'LISTENING' ? 'listen' : 'other'"><i /><em>{{ p.state || '—' }}</em></span>
+                  <div class="tools-row-main port-main">
+                    <img v-if="iconOf(p.path)" :src="iconOf(p.path)" alt="" />
+                    <div><b>{{ p.process }}</b><small class="mono dim">PID {{ p.pid }}</small></div>
+                  </div>
+                  <button type="button" class="toggle" :title="killArmPid === p.pid ? '再次点击确认终止' : '结束进程 (taskkill /F)'" :disabled="toolsBusy === `kill:${p.pid}`" @click="armKill(p.pid)">
+                    <svg viewBox="0 0 60 30" class="tg-svg kill" :class="{ armed: killArmPid === p.pid }" aria-hidden="true"><rect class="tg-track" x="0" y="0" width="60" height="30" rx="15" /><circle class="tg-thumb" cx="15" cy="15" r="13" /><circle class="tg-hi" cx="13" cy="11" r="4" /></svg>
+                  </button>
+                </div>
+              </div>
+              <p class="panel-footnote">共 {{ filteredPorts.length }} 条 · 「结束进程」以 taskkill /F 仅结束非系统关键进程。</p>
+            </section>
+          </template>
+
+          <template v-else-if="toolsTab === 'services'">
+            <section class="panel">
+              <div class="panel-heading"><div><span class="panel-kicker">系统服务</span><h2>服务与负载</h2></div>
+                <div class="panel-actions">
+                  <input v-model="serviceFilter" class="filter-input" placeholder="过滤服务名称" />
+                  <button class="button ghost" :disabled="toolsBusy === 'services'" @click="loadServices()"><RefreshCw :size="15" :class="{ spin: toolsBusy === 'services' }" /> 刷新</button>
+                </div></div>
+              <div v-if="!serviceOverview" class="empty-state"><LoaderCircle v-if="toolsBusy === 'services'" :size="26" class="spin" /><p v-else>点击「刷新」读取服务与系统负载。</p></div>
+              <template v-else>
+                <div class="meters-row">
+                  <div class="meter-card">
+                    <div class="meter-top"><b>CPU 占用</b><em>{{ sparkLatest(cpuHistory).toFixed(1) }}%</em></div>
+                    <svg class="spark" viewBox="0 0 100 30" preserveAspectRatio="none"><polyline v-if="cpuHistory.length > 1" :points="sparkPoints(cpuHistory)" /></svg>
+                    <span>每 2 秒实时采样 · 最近 {{ cpuHistory.length }} 次</span>
+                  </div>
+                  <div class="meter-card">
+                    <div class="meter-top"><b>物理内存</b><em>{{ sparkLatest(memHistory).toFixed(1) }}%</em></div>
+                    <svg class="spark mem" viewBox="0 0 100 30" preserveAspectRatio="none"><polyline v-if="memHistory.length > 1" :points="sparkPoints(memHistory)" /></svg>
+                    <span>{{ formatSize(serviceOverview.memoryUsedBytes) }} / {{ formatSize(serviceOverview.memoryTotalBytes) }}</span>
+                  </div>
+                  <div class="meter-card">
+                    <div class="meter-top"><b>服务状态</b><em>{{ services.filter(s => s.state === 'Running').length }} 运行中</em></div>
+                    <div class="meter-track mini"><i :style="{ width: `${services.length ? services.filter(s => s.state === 'Running').length / services.length * 100 : 0}%` }" /></div>
+                    <span>共 {{ services.length }} 个服务</span>
+                  </div>
+                </div>
+                <div class="tools-list svc-list">
+                  <div v-for="s in filteredServices" :key="s.name" class="tools-row svc-row">
+                    <span class="svc-state" :class="s.state === 'Running' ? 'run' : 'stopped'"><i /><em>{{ s.state === 'Running' ? '运行中' : '已停止' }}</em></span>
+                    <div class="tools-row-main"><b>{{ s.displayName }}</b><small class="mono dim" :title="s.name">{{ s.name }}</small></div>
+                    <span class="svc-mode" :title="s.startMode"><i :class="s.startMode === 'Automatic' || s.startMode === 'AutomaticDelayed' ? 'auto' : s.startMode === 'Manual' ? 'manual' : 'disabled'" /><em>{{ s.startMode === 'Automatic' ? '自动' : s.startMode === 'AutomaticDelayed' ? '自动(延迟)' : s.startMode === 'Manual' ? '手动' : s.startMode === 'Disabled' ? '已禁用' : s.startMode }}</em></span>
+                    <button type="button" class="toggle" :class="{ on: svcSwitchOn(s) }" :title="serviceArm === s.name ? '再次点击确认' : s.state === 'Running' ? '停止服务' : '启动服务'" :disabled="toolsBusy === `svc:${s.name}`" @click="armService(s.name)">
+                      <svg viewBox="0 0 60 30" class="tg-svg" :class="{ on: svcSwitchOn(s) }" aria-hidden="true"><rect class="tg-track" x="0" y="0" width="60" height="30" rx="15" /><circle class="tg-thumb" cx="15" cy="15" r="13" /><circle class="tg-hi" cx="13" cy="11" r="4" /></svg>
+                    </button>
+                  </div>
+                  <div v-if="!filteredServices.length" class="empty-state"><p>没有匹配的服务</p></div>
+                </div>
+              </template>
+              <p class="panel-footnote">启动/停止服务需管理员权限。</p>
+            </section>
+          </template>
+
+          <template v-else-if="toolsTab === 'tasks'">
+            <TaskSchedulerPanel />
+          </template>
+
+          <template v-else-if="toolsTab === 'reserved'">
+            <SystemReservedPanel />
+          </template>
+
+          <template v-else-if="toolsTab === 'recycle'">
+            <section class="cleanup-list panel">
+              <div class="cleanup-toolbar">
+                <div><h2>回收站索引</h2><p>数据文件（$R）与索引记录（$I）的配对情况。孤儿索引会让资源管理器打开回收站变慢。</p></div>
+                <div class="cleanup-actions">
+                  <button class="button secondary" :disabled="recycleHealthLoading" @click="loadRecycleHealth"><LoaderCircle v-if="recycleHealthLoading" :size="16" class="spin" /><Search v-else :size="16" /> 重新检查</button>
+                  <button class="button danger" :disabled="!recycleHealth?.totalOrphans" @click="purgeOrphans">{{ purgeArmed ? '再次点击确认' : '清理孤儿索引' }}</button>
+                </div>
+              </div>
+              <div v-if="recycleHealth && recycleHealth.drives.length" class="table-wrap">
+                <table>
+                  <thead><tr><th>盘符</th><th>索引 $I</th><th>数据 $R</th><th>孤儿</th><th>占用</th></tr></thead>
+                  <tbody>
+                    <tr v-for="d in recycleHealth.drives" :key="d.drive">
+                      <td><b>{{ d.drive }}</b></td>
+                      <td>{{ formatCount(d.indexFiles) }}</td>
+                      <td>{{ formatCount(d.dataFiles) }}</td>
+                      <td :class="{ 'text-danger': d.orphanIndexes > 0 }">{{ formatCount(d.orphanIndexes) }}</td>
+                      <td class="muted">{{ formatSize(d.orphanBytes) }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+              <div v-else-if="!recycleHealthLoading" class="no-matches">未发现回收站条目</div>
+              <div class="cleanup-footnote"><ShieldCheck :size="16" /><span>共 {{ formatCount(recycleHealth?.totalOrphans ?? 0) }} 个孤儿索引 · {{ formatSize(recycleHealth?.totalOrphanBytes ?? 0) }}。清理只删索引，不删数据文件。</span></div>
+            </section>
+          </template>
+          <template v-else-if="toolsTab === 'processes'">
+            <section class="panel">
+              <div class="panel-heading"><div><span class="panel-kicker">实时进程</span><h2>进程管理</h2></div>
+                <div class="panel-actions">
+                  <input v-model="processFilter" class="filter-input" placeholder="过滤进程名 / PID / 公司" />
+                  <button class="button ghost" :disabled="toolsBusy === 'processes'" @click="loadProcesses()"><RefreshCw :size="15" :class="{ spin: toolsBusy === 'processes' }" /> 刷新</button>
+                </div></div>
+              <div v-if="!filteredProcesses.length" class="empty-state"><LoaderCircle v-if="toolsBusy === 'processes'" :size="26" class="spin" /><p v-else>暂无进程数据，点击「刷新」采样（约 1 秒）。</p></div>
+              <div v-else class="tools-list proc-list">
+                <div v-for="p in filteredProcesses" :key="p.pid" class="tools-row proc-row">
+                  <span class="tools-row-icon plain"><img v-if="iconOf(p.path)" :src="iconOf(p.path)" alt="" /><AppWindow v-else :size="16" /></span>
+                  <div class="tools-row-main"><b>{{ p.name }}</b><small v-if="p.windowTitle" class="dim" :title="p.windowTitle">{{ p.windowTitle }}</small><small v-else-if="p.company" class="dim">{{ p.company }}</small></div>
+                  <span class="proc-cpu"><b>{{ p.cpuPercent.toFixed(0) }}%</b><i><em :style="{ width: `${Math.min(100, p.cpuPercent)}%` }" /></i></span>
+                  <b class="proc-mem mono">{{ formatSize(p.memoryBytes) }}</b>
+                  <div class="proc-actions">
+                    <button class="icon-button" title="打开所在文件夹" :disabled="!p.path" @click="openProcessDir(p)"><FolderOpen :size="15" /></button>
+                    <button type="button" class="toggle" :title="killArmPid === p.pid ? '再次点击确认终止' : '结束进程'" :disabled="toolsBusy === `kill:${p.pid}`" @click="armKill(p.pid)">
+                      <svg viewBox="0 0 60 30" class="tg-svg kill" :class="{ armed: killArmPid === p.pid }" aria-hidden="true"><rect class="tg-track" x="0" y="0" width="60" height="30" rx="15" /><circle class="tg-thumb" cx="15" cy="15" r="13" /><circle class="tg-hi" cx="13" cy="11" r="4" /></svg>
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <p class="panel-footnote">CPU 为两次采样差值估算（约 0.9s 窗口），结束进程使用 taskkill /F，系统关键进程不可结束。</p>
+            </section>
+          </template>
+        </div>
+      </template>
