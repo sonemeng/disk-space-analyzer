@@ -1,5 +1,0 @@
-capHistory
-startSystemSampling
-stopSystemSampling
-doKill
-doService
