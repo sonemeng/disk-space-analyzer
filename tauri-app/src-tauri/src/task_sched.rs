@@ -504,6 +504,10 @@ mod platform {
     /// 从备份 XML 还原一个任务。
     ///
     /// `TASK_LOGON_NONE` 表示「按 XML 里记录的 principal 注册」，不额外覆盖身份。
+    ///
+    /// 删除残留不再有自动回滚分支（复查仍在即删除未发生，无需还原），
+    /// 这里保留给测试里的往返校验，以及备份目录需要手工恢复的场景。
+    #[allow(dead_code)]
     pub fn restore_from_xml(folder_path: &str, name: &str, xml: &str) -> Result<(), String> {
         let _guard = com_init();
         let service = open_service()?;
